@@ -49,9 +49,9 @@ source("disaggregate_growth_tau_kkt.R", local = TRUE)
 # ==============================================================================
 
 # Choose vintage mode:
+#   "current"               -> QNEA latest live release (asOf = NULL; default)
 #   "consistent_2026_09_30" -> QNEA asOf = "2026-09-30T23:59:59Z" (pre-Oct 2026 WEO)
-#   "current"               -> QNEA latest live release (asOf = NULL)
-VINTAGE_MODE <- "consistent_2026_09_30"
+VINTAGE_MODE <- "current"
 
 CONSISTENT_VINTAGE_AS_OF <- "2026-09-30T23:59:59Z"
 
@@ -68,13 +68,11 @@ QNEA_START_PERIOD <- "2000-Q1"
 QNEA_END_PERIOD   <- "2026-Q4"
 PLOT_START_YEAR   <- 2024L
 
-# Structural tau-KKT calibration settings (unanchored default: anchor_weight = 0)
-ANCHOR_WEIGHT           <- 0
-BENCHMARK_ECONOMY       <- "USA"
-US_TARGET_Y1_ERR_SD_MULT <- 0.20  # 0.20 * non-COVID SD(US q/q) ~= 0.11 pp
-US_TAU_OVERRIDE         <- NULL   # Set numeric value to bypass USA root solve
-TAU_POWER               <- 1
-MULTIPLIER_BOUNDS       <- c(0.25, 4)
+# Automated data-driven tau-KKT-SQP calibration settings (zero vintage metadata needed)
+MISMATCH_SHARE          <- 0.025 # Maps historical irregular-to-cyclical variance eta_irreg -> tau
+TAU_BOUNDS              <- c(0.01, 0.25)
+W0_RANGE                <- c(0.15, 0.65)
+LAMBDA_D2               <- 1.0
 EXCLUDE_YEARS           <- c(2020L, 2021L)
 
 # 20 full-history QNEA SA candidate economies
@@ -129,10 +127,15 @@ resolve_vintage_config <- function(vintage_mode, consistent_as_of = CONSISTENT_V
   }
 
   if (vintage_mode == "consistent_2026_09_30") {
+    as_of_clean <- if (is.null(consistent_as_of) || identical(consistent_as_of, "NULL") || !nzchar(consistent_as_of)) {
+      NULL
+    } else {
+      consistent_as_of
+    }
     list(
       mode       = "consistent_2026_09_30",
       slug       = "2026_09_30",
-      qnea_as_of = consistent_as_of,
+      qnea_as_of = as_of_clean,
       label      = "QNEA vintage: 2026-09-30 (pre-Oct 2026 WEO)"
     )
   } else {
@@ -436,130 +439,38 @@ filter_available_economies <- function(
 
 
 # ==============================================================================
-# 3. BENCHMARK & CROSS-COUNTRY TAU CALIBRATION (FY-AWARE)
+# 3. AUTOMATED DATA-DRIVEN PANEL CALIBRATION (NO VINTAGE TRACKING OR BENCHMARK)
 # ==============================================================================
 
-#' Compute benchmark tau on USA and scale across all retained economies by V_i / V_bench
+#' Automatically calibrate (tau, anchor_weight, lambda_d2) per economy from QNEA history
 calibrate_panel_tau <- function(
   retained_meta,
   q_panel,
-  weo_forecasts,
-  benchmark_economy = BENCHMARK_ECONOMY,
-  us_sd_mult        = US_TARGET_Y1_ERR_SD_MULT,
-  us_tau_override   = US_TAU_OVERRIDE,
-  anchor_weight     = ANCHOR_WEIGHT,
-  power             = TAU_POWER,
-  multiplier_bounds = MULTIPLIER_BOUNDS,
-  exclude_years     = EXCLUDE_YEARS
+  mismatch_share = MISMATCH_SHARE,
+  tau_bounds     = TAU_BOUNDS,
+  w0_range       = W0_RANGE,
+  lambda_d2      = LAMBDA_D2,
+  exclude_years  = EXCLUDE_YEARS
 ) {
-  if (!(benchmark_economy %in% retained_meta$country_code)) {
-    stop(
-      sprintf("Benchmark economy '%s' is not present in the retained panel.", benchmark_economy),
-      call. = FALSE
-    )
-  }
-
-  b_row <- retained_meta |> dplyr::filter(country_code == benchmark_economy)
-  b_full <- q_panel |>
-    dplyr::filter(country_code == benchmark_economy) |>
-    dplyr::arrange(year, quarter)
-
-  b_q_sd <- b_full |>
-    dplyr::mutate(
-      q_idx   = 4L * as.integer(year) + as.integer(quarter),
-      qoq_pct = dplyr::if_else(q_idx - dplyr::lag(q_idx, 1L) == 1L, 100 * (value / dplyr::lag(value, 1L) - 1), NA_real_)
-    ) |>
-    dplyr::filter(is.finite(qoq_pct), !(year %in% as.integer(exclude_years))) |>
-    dplyr::pull(qoq_pct) |>
-    stats::sd()
-
-  if (!is.finite(b_q_sd) || b_q_sd <= 0) {
-    stop("Failed to compute positive non-COVID quarterly SD for benchmark economy.", call. = FALSE)
-  }
-
-  target_y1_err_pp <- us_sd_mult * b_q_sd
-  b_ann <- weo_forecasts |>
-    dplyr::filter(country_code == benchmark_economy) |>
-    dplyr::arrange(year) |>
-    dplyr::select(year, ann_growth_pct)
-
-  first_fy_b <- min(b_ann$year)
-  base_yr_b <- floor((fy_start_q_idx(first_fy_b, b_row$fy_start_quarter[[1]], b_row$fy_label_by[[1]]) - 4L) / 4L)
-  b_obs <- b_full |>
-    dplyr::filter(year >= min(base_yr_b - 1L, 2024L)) |>
-    dplyr::select(year, quarter, value)
-
-  if (is.null(us_tau_override)) {
-    bench_fit <- calibrate_benchmark_tau_by_y1_error(
-      observed_q       = b_obs,
-      annual_forecasts = b_ann,
-      target_y1_err_pp = target_y1_err_pp,
-      anchor_weight    = anchor_weight,
-      interval         = c(1e-4, 10),
-      fy_start_quarter = b_row$fy_start_quarter[[1]],
-      fy_label_by      = b_row$fy_label_by[[1]]
-    )
-    tau_bench <- bench_fit$tau_bench
-  } else {
-    bench_fit <- NULL
-    tau_bench <- as.numeric(us_tau_override)
-  }
-
-  # Compute volatility statistics using each economy's own fiscal calendar
-  vol_tbl <- purrr::pmap_dfr(
-    retained_meta |> dplyr::select(country_code, country_name, fy_start_quarter, fy_label_by, last_obs_period, k_obs),
-    function(country_code, country_name, fy_start_quarter, fy_label_by, last_obs_period, k_obs) {
-      sub_q <- q_panel |>
-        dplyr::filter(country_code == !!country_code) |>
-        dplyr::arrange(year, quarter) |>
-        dplyr::select(year, quarter, value)
-      stats_row <- compute_economy_volatility_stats(
-        quarterly_history = sub_q,
-        economy_col       = NULL,
-        scale_method      = "mad",
-        exclude_years     = exclude_years,
-        fy_start_quarter  = fy_start_quarter,
-        fy_label_by       = fy_label_by
-      )
-      dplyr::bind_cols(
-        tibble::tibble(
-          country_code     = country_code,
-          country_name     = country_name,
-          fy_start_quarter = fy_start_quarter,
-          fy_label_by      = fy_label_by,
-          last_obs_period  = last_obs_period,
-          k_obs            = k_obs
-        ),
-        stats_row
-      )
-    }
+  param_tbl <- calibrate_disagg_params(
+    quarterly_history = q_panel |> dplyr::select(country_code, year, quarter, value),
+    economy_col       = "country_code",
+    benchmark_economy = NULL,
+    mismatch_share    = mismatch_share,
+    tau_bounds        = tau_bounds,
+    w0_range          = w0_range,
+    lambda_d2         = lambda_d2,
+    exclude_years     = exclude_years
   )
 
-  v_bench <- vol_tbl$vol_ratio[vol_tbl$country_code == benchmark_economy]
-  if (length(v_bench) != 1L || !is.finite(v_bench) || v_bench <= 0) {
-    stop("Benchmark economy lacks a valid positive vol_ratio.", call. = FALSE)
-  }
-
-  lo_m <- as.numeric(multiplier_bounds[[1]])
-  hi_m <- as.numeric(multiplier_bounds[[2]])
-
-  calibration_tbl <- vol_tbl |>
-    dplyr::mutate(
-      fallback_used  = !is.finite(vol_ratio) | vol_ratio <= 0,
-      rel_ratio      = dplyr::if_else(fallback_used, NA_real_, vol_ratio / v_bench),
-      raw_multiplier = dplyr::if_else(fallback_used, NA_real_, rel_ratio^power),
-      multiplier     = dplyr::if_else(fallback_used, 1, pmin(pmax(raw_multiplier, lo_m), hi_m)),
-      was_clamped    = !fallback_used & (raw_multiplier < lo_m | raw_multiplier > hi_m),
-      tau            = as.numeric(tau_bench) * multiplier,
-      anchor_weight  = as.numeric(anchor_weight)
-    )
+  calibration_tbl <- retained_meta |>
+    dplyr::left_join(param_tbl, by = "country_code")
 
   list(
-    calibration_tbl  = calibration_tbl,
-    bench_fit        = bench_fit,
-    tau_bench        = tau_bench,
-    target_y1_err_pp = target_y1_err_pp,
-    us_sd_q          = b_q_sd
+    calibration_tbl = calibration_tbl,
+    tau_median      = stats::median(calibration_tbl$tau, na.rm = TRUE),
+    tau_range       = range(calibration_tbl$tau, na.rm = TRUE),
+    w0_range_est    = range(calibration_tbl$anchor_weight, na.rm = TRUE)
   )
 }
 
@@ -575,8 +486,8 @@ run_panel_disaggregation <- function(
   weo_forecasts,
   plot_start_year = PLOT_START_YEAR
 ) {
-  exact_label <- "Exact linear (tau = 0)"
-  cal_label   <- "Calibrated tau (w0 = 0)"
+  exact_label <- "Exact SQP (tau = 0)"
+  cal_label   <- "Auto-calibrated tau-KKT-SQP"
 
   q_export_list <- list()
   q_plot_list   <- list()
@@ -609,7 +520,8 @@ run_panel_disaggregation <- function(
       observed_q       = obs_i,
       annual_forecasts = ann_i,
       tau              = 0,
-      anchor_weight    = 0,
+      anchor_weight    = row$anchor_weight[[1]],
+      lambda_d2        = row$lambda_d2[[1]],
       fy_start_quarter = fsq,
       fy_label_by      = flb
     )
@@ -618,6 +530,7 @@ run_panel_disaggregation <- function(
       annual_forecasts = ann_i,
       tau              = row$tau[[1]],
       anchor_weight    = row$anchor_weight[[1]],
+      lambda_d2        = row$lambda_d2[[1]],
       fy_start_quarter = fsq,
       fy_label_by      = flb
     )
@@ -697,8 +610,9 @@ run_panel_disaggregation <- function(
         y2_err_pp         = if (nrow(ac) >= 2L) ac$total_error_pp[[2]] else NA_real_,
         y3_err_pp         = if (nrow(ac) >= 3L) ac$total_error_pp[[3]] else NA_real_,
         max_outer_err_pp  = max(outer_errs),
-        vol_ratio         = row$vol_ratio[[1]],
-        rel_ratio         = row$rel_ratio[[1]],
+        eta_irreg         = row$eta_irreg[[1]],
+        acf1_q            = row$acf1_q[[1]],
+        rel_eta_ratio     = row$rel_eta_ratio[[1]],
         multiplier        = row$multiplier[[1]],
         was_clamped       = isTRUE(row$was_clamped[[1]])
       )
@@ -747,26 +661,19 @@ build_overview_grids <- function(
   dropped_meta,
   vintage_cfg,
   weo_meta,
-  benchmark_economy = BENCHMARK_ECONOMY,
-  plot_start_year   = PLOT_START_YEAR,
-  forecast_years    = FORECAST_YEARS
+  plot_start_year = PLOT_START_YEAR,
+  forecast_years  = FORECAST_YEARS
 ) {
   cal_tbl <- cal_out$calibration_tbl
   n_econs <- nrow(retained_meta)
   exact_lbl <- results$exact_label
   cal_lbl   <- results$cal_label
 
-  b_diag <- results$diag_df |>
-    dplyr::filter(country_code == benchmark_economy, scenario == cal_lbl)
-  b_tau <- b_diag$tau[[1]]
-  b_k   <- b_diag$k_obs[[1]]
-  b_err <- abs(b_diag$y1_err_pp[[1]])
-
   facet_levels <- cal_tbl |>
     dplyr::arrange(dplyr::desc(tau), country_code) |>
     dplyr::mutate(
       code_tag = dplyr::if_else(fy_start_quarter != 1L, paste0(country_code, "*"), country_code),
-      flbl     = sprintf("%s (tau=%.3f, k=%d)", code_tag, tau, k_obs)
+      flbl     = sprintf("%s (tau=%.3f, w0=%.2f, k=%d)", code_tag, tau, anchor_weight, k_obs)
     )
 
   # Build caption summarizing dropped economies and fiscal-year footnote
@@ -830,9 +737,10 @@ build_overview_grids <- function(
         n_econs, as.integer(plot_start_year), max(forecast_years)
       ),
       subtitle = sprintf(
-        "%s | %s (%s) | %s k=%d Y1 err=%.4f pp (tau=%.4f, w0=0; exact Y3, Y2 if k<=1)",
+        "%s | %s (%s) | Data-calibrated tau in [%.3f, %.3f] (median %.3f), w0 in [%.2f, %.2f] | exact arithmetic Y3+",
         vintage_cfg$label, weo_meta$structure_id, weo_meta$indicator,
-        benchmark_economy, b_k, b_err, b_tau
+        cal_out$tau_range[[1L]], cal_out$tau_range[[2L]], cal_out$tau_median,
+        cal_out$w0_range_est[[1L]], cal_out$w0_range_est[[2L]]
       ),
       x        = NULL,
       y        = "Quarter-on-quarter growth (%, non-annualized)",
@@ -872,8 +780,8 @@ build_overview_grids <- function(
         n_econs, min(forecast_years), max(forecast_years)
       ),
       subtitle = sprintf(
-        "IMF WEO Target vs. True Implied Annual Growth | %s | %s tau=%.4f, w0=0 (exact Y3)",
-        vintage_cfg$label, benchmark_economy, b_tau
+        "IMF WEO Target vs. True Implied Annual Growth | %s | Data-calibrated median tau=%.3f (exact arithmetic Y3+)",
+        vintage_cfg$label, cal_out$tau_median
       ),
       x        = NULL,
       y        = "Annual-average growth (%)",
@@ -904,8 +812,8 @@ run_imf_public_example <- function(
   cat("==============================================================================\n")
   cat("IMF Public SDMX 3.0 API: Annual-to-Quarterly GDP Growth Disaggregation\n")
   cat(sprintf("  %s\n", vintage_cfg$label))
-  cat(sprintf("  WEO indicator: %s | Forecast years: %d-%d | w0 = %.2f\n",
-              weo_indicator, min(forecast_years), max(forecast_years), ANCHOR_WEIGHT))
+  cat(sprintf("  WEO indicator: %s | Forecast years: %d-%d | Calibration: automated data-driven (QNEA Kalman MLE)\n",
+              weo_indicator, min(forecast_years), max(forecast_years)))
   cat("==============================================================================\n\n")
 
   cat("1/5 Fetching quarterly SA real GDP from public IMF.STA/QNEA/+...\n")
@@ -946,18 +854,19 @@ run_imf_public_example <- function(
     }
   }
 
-  cat(sprintf("\n3/5 Calibrating tau (benchmark: %s, target = %.2f x non-COVID SD)...\n",
-              BENCHMARK_ECONOMY, US_TARGET_Y1_ERR_SD_MULT))
+  cat("\n3/5 Auto-calibrating (tau, anchor_weight) per economy from QNEA history...\n")
   cal_out <- calibrate_panel_tau(
     retained_meta = filtered$retained,
-    q_panel       = filtered$q_panel,
-    weo_forecasts = filtered$weo_forecasts
+    q_panel       = filtered$q_panel
   )
-  cat(sprintf("    %s non-COVID SD(q/q) = %.4f pp | target max |Y1 err| = %.4f pp | tau_%s = %.6f\n",
-              BENCHMARK_ECONOMY, cal_out$us_sd_q, cal_out$target_y1_err_pp,
-              BENCHMARK_ECONOMY, cal_out$tau_bench))
+  cat(sprintf(
+    "    Calibrated %d economies: tau in [%.4f, %.4f] (median %.4f), anchor_weight in [%.3f, %.3f]\n",
+    nrow(cal_out$calibration_tbl),
+    cal_out$tau_range[[1L]], cal_out$tau_range[[2L]], cal_out$tau_median,
+    cal_out$w0_range_est[[1L]], cal_out$w0_range_est[[2L]]
+  ))
 
-  cat("4/5 Running exact (tau = 0) and calibrated tau-KKT disaggregation...\n")
+  cat("4/5 Running exact (tau = 0) and auto-calibrated tau-KKT-SQP disaggregation...\n")
   results <- run_panel_disaggregation(
     cal_tbl       = cal_out$calibration_tbl,
     q_panel       = filtered$q_panel,
@@ -995,15 +904,15 @@ run_imf_public_example <- function(
     na = ""
   )
 
-  cat("\nCalibration & Annual-Error Summary (Calibrated tau, w0 = 0):\n")
+  cat("\nAutomated Calibration & Annual-Error Summary (Auto-calibrated tau-KKT-SQP):\n")
   print(
     results$diag_df |>
       dplyr::filter(scenario == results$cal_label) |>
       dplyr::arrange(dplyr::desc(tau), country_code) |>
       dplyr::mutate(
-        dplyr::across(c(tau, rho_y1, rho_y2, effective_df, sd_delta_qoq_pp, y1_err_pp, y2_err_pp, y3_err_pp), ~ round(.x, 4))
+        dplyr::across(c(eta_irreg, acf1_q, tau, anchor_weight, effective_df, sd_delta_qoq_pp, y1_err_pp, y2_err_pp, y3_err_pp), ~ round(.x, 4))
       ) |>
-      dplyr::select(country_code, fy_start_quarter, k_obs, last_obs_period, tau, rho_y1, rho_y2, effective_df, y1_err_pp, y2_err_pp, y3_err_pp) |>
+      dplyr::select(country_code, fy_start_quarter, k_obs, last_obs_period, eta_irreg, acf1_q, tau, anchor_weight, effective_df, y1_err_pp, y2_err_pp, y3_err_pp) |>
       as.data.frame(),
     row.names = FALSE
   )

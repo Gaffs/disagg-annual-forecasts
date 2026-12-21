@@ -1,25 +1,39 @@
-# Annual-to-Quarterly GDP Growth Disaggregation (`tau`-KKT Method)
+# Annual-to-Quarterly GDP Growth Disaggregation (`tau`-KKT-SQP Method)
 
-Technical guide and reference documentation for [disaggregate_growth_tau_kkt.R](disaggregate_growth_tau_kkt.R) — a standalone, self-contained tidyverse R script that converts multi-year annual-average GDP growth forecasts into smooth quarterly growth paths when part of the first forecast year is already observed.
+Technical guide, mathematical reference, and vintage-free parameter calibration manual for [disaggregate_growth_tau_kkt.R](disaggregate_growth_tau_kkt.R) — a standalone, self-contained tidyverse R library that converts 1–5+ years of annual-average GDP growth forecasts into smooth, economically coherent quarterly growth paths when $`k \in \{0, 1, 2, 3\}`$ quarters of the first forecast year are already observed.
 
 ---
 
 ## 1. Overview & Quick Start
 
-Economic institutions often publish 1–5+ years of annual-average GDP growth forecasts alongside quarterly national accounts in which $`k \in \{0, 1, 2, 3\}`$ quarters of the first forecast year are already known. Finding a quarterly growth path that agrees with those annual forecasts sounds simple, but forcing an *exact* match on the first year late in the year (for example, when Q1–Q3 are already published and only Q4 remains unknown) can cause Q4 to swing sharply to absorb even small data noise, revisions, or timing gaps between the quarterly release and the annual forecast.
+Economic institutions regularly publish 1–5+ years of annual-average real GDP growth forecasts alongside quarterly national accounts in which $`k \in \{0, 1, 2, 3\}`$ quarters of the first forecast year are already known. Forcing a quarterly path to hit the Year-1 annual target *exactly* late in the year (especially at $`k = 3`$, when `Q1–Q3` are published and only `Q4` remains free) amplifies even minor revisions, rounding, or timing mismatches between the quarterly release and the annual forecast by **$`4\times`$** in `Q4`, triggering an artificial spike or drop followed by a sharp Year-2 rebound.
 
-`disaggregate_growth_tau_kkt()` resolves this trade-off with a single tuning parameter, `tau`, using the Mariano–Murasawa (2003) approximation and a closed-form mixed hard/soft Karush–Kuhn–Tucker (KKT) linear solve. It requires only `tidyverse` and base R (`solve()`, `stats::uniroot()`, `stats::cor()`).
+`disaggregate_growth_tau_kkt()` resolves this trade-off with a closed-form **unified dual-regularized Karush–Kuhn–Tucker (KKT) saddle-point solver** coupled with **2–4 exact Gauss–Newton Sequential Quadratic Programming (SQP) steps**:
 
-### Minimal Example (Quarterly Levels)
+- **Zero external solver dependencies:** Uses only `tidyverse` and base R (`solve()`, `stats::optim()`, `stats::uniroot()`, `stats::cor()`).
+- **Exact arithmetic annual reconciliation:** Eliminates the Mariano–Murasawa (2003) geometric-vs.-arithmetic mean bias to machine precision (`< 1e-11 pp` on exact outer years, even after severe intra-year shocks).
+- **Full cross-year error covariance:** Captures the $`\approx 0.48`$ correlation between Year-1 and Year-2 tracking discrepancies when $`k \ge 2`$ observed quarters overlap both annual windows.
+- **Smooth boundary hand-offs & trend preservation:** Combines a local-level Kalman-filtered boundary anchor (`anchor_weight = 0.35`, `filter_anchor = TRUE`) with first-difference tension and second-difference curvature penalties (`lambda_d2 = 1.0`), ensuring valid regularization across **all** forecast horizons ($`H \ge 1`$) without boundary cliffs or terminal-year flattening.
+- **No vintage tracking required:** Works out of the box when historical forecast/data vintages are unavailable, with principled vintage-free calibration helpers.
+
+### Minimal Example (Automated Data-Driven Calibration on Quarterly Levels)
+
+When `observed_q` includes historical quarterly observations ($`\ge 12`$ non-crisis quarters; automatically falls back to structural defaults on shorter snippets), setting `tau = "auto"` and `anchor_weight = "auto"` (or calling `calibrate_disagg_params()` directly) estimates the irregular-to-cyclical variance ratio and quarterly persistence automatically without needing historical forecast vintages:
 
 ```r
 source("disaggregate_growth_tau_kkt.R")
 
-# Observed quarterly GDP levels (contiguous, starting at or before (Y1-1)Q1)
+# Observed quarterly SA real GDP levels (4+ years of history ending in 2026-Q3, k = 3)
 obs_levels <- tibble::tibble(
-  year    = c(2025, 2025, 2025, 2025, 2026, 2026, 2026),
-  quarter = c(1,    2,    3,    4,    1,    2,    3),
-  value   = c(100.0, 100.99, 101.96, 102.01, 102.64, 103.21, 104.29)
+  year    = c(rep(2022:2025, each = 4), 2026, 2026, 2026),
+  quarter = c(rep(1:4, 4),              1,    2,    3),
+  value   = c(
+    93.40, 93.85, 94.42, 94.95,   # 2022
+    95.55, 96.10, 96.78, 97.35,   # 2023
+    98.02, 98.68, 99.25, 99.60,   # 2024
+    100.0, 100.99, 101.96, 102.01,# 2025
+    102.64, 103.21, 104.29        # 2026 Q1-Q3
+  )
 )
 
 # Annual-average real GDP growth forecasts (%, consecutive years)
@@ -28,27 +42,34 @@ ann_forecasts <- tibble::tibble(
   ann_growth_pct = c(2.33, 2.29, 2.06)
 )
 
-# Disaggregate with default tau = 0.10 and unanchored boundary (anchor_weight = 0)
-fit <- disaggregate_growth_tau_kkt(obs_levels, ann_forecasts, tau = 0.10)
+# Inspect automated data-driven parameter estimates (or pass tau = "auto", anchor_weight = "auto")
+params <- calibrate_disagg_params(obs_levels)
+fit <- disaggregate_growth_tau_kkt(
+  observed_q       = obs_levels,
+  annual_forecasts = ann_forecasts,
+  tau              = "auto",
+  anchor_weight    = "auto"
+)
 
 fit$quarterly     # Combined observed + forecast quarterly path
-fit$annual_check  # Target vs. linearized approx vs. true compounded annual growth
-fit$diagnostics   # Parameters, variance ratios rho, effective df, and error metrics
+fit$annual_check  # Target vs. true arithmetic compounded vs. Mariano-Murasawa approx
+fit$diagnostics   # Calibrated tau, anchor_weight, Sigma_rho, effective_df, and volatility metrics
 ```
 
-Passing the same quick-start data across three values of `tau` illustrates the smoothing effect right away (`2026-Q3` observed growth is `+1.05%`, `k = 3`, `anchor_weight = 0`):
+Evaluating the `2025–2026` quick-start window across fixed values of `tau` (`2026-Q3` observed growth is `+1.05%`, `k = 3`, `anchor_weight = 0.35`, `lambda_d2 = 1.0`) illustrates how `tau` governs late-year shock absorption:
 
-| `tau` | `eff. df` | Implied `2026-Q4` q/q | Forecast `SD(Δq/q)` (pp) | Annual Errors: `(2026, 2027, 2028)` (pp) |
-| :---: | :---: | :---: | :---: | :---: |
-| `0.00` (exact) | `3.000` | `-0.037%` | `0.2428` | `(-0.0010, +0.0010, -0.0026)` |
-| `0.06` | `2.200` | `+0.383%` | `0.0484` | `(+0.1072, -0.0025, -0.0004)` |
-| `0.10` (default) | `2.130` | `+0.420%` | `0.0314` | `(+0.1167, -0.0028, -0.0002)` |
+| `tau` | `eff. df` | Implied `2026-Q4` q/q | Full-Path `SD(Δq/q)` (incl. boundary, pp) | Interior `SD(Δq/q)` (pp) | True Annual Errors: `(2026, 2027, 2028)` (pp) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| `0.00` (exact) | `3.000` | `-0.033%` | `0.4355` | `0.2467` | `(0.0000, 0.0000, 0.0000)` |
+| `0.02` | `2.329` | `+0.373%` | `0.2337` | `0.0582` | `(+0.1046, +0.0165, 0.0000)` |
+| **`0.05` (default)** | **`2.163`** | **`+0.469%`** | **`0.1941`** | **`0.0139`** | **`(+0.1293, +0.0207, 0.0000)`** |
+| `0.10` | `2.087` | `+0.508%` | `0.1800` | `0.0043` | `(+0.1394, +0.0229, 0.0000)` |
 
-At `tau = 0.00`, hitting the 2026 annual target almost exactly forces `2026-Q4` down to `-0.037%`, followed by a sharp rebound in 2027. Raising `tau` to `0.10` removes 87% of the quarterly volatility (`0.2428` → `0.0314 pp`) and brings `2026-Q4` to a smooth `+0.420%`, while keeping 2027 and 2028 within `0.003 pp` of target at the cost of a modest `+0.117 pp` deviation in 2026.
+At `tau = 0.00`, hitting all three arithmetic annual targets to machine zero forces `2026-Q4` down to `-0.033%` (a `-1.08 pp` cliff from `2026-Q3`), followed by a sharp rebound in 2027. At the default `tau = 0.05`, the smoother cuts full-path volatility by more than half (`0.4355 → 0.1941 pp`), eliminates 94% of interior forecast volatility (`0.2467 → 0.0139 pp`), brings `2026-Q4` to a smooth `+0.469%`, and hits `2028` **to exact machine precision (`0.0000 pp`)**.
 
 ### Minimal Example (Quarterly Growth Rates)
 
-You may pass `qoq_pct` instead of `value` (from `(Y1-1)Q2` onward). Set `annualized = TRUE` if the growth rates are annualized (SAAR %):
+You may pass `qoq_pct` instead of `value` (from `(Y1-1)Q2` onward). Set `annualized = TRUE` if the input rates are annualized (SAAR %):
 
 ```r
 obs_growth <- tibble::tibble(
@@ -57,7 +78,8 @@ obs_growth <- tibble::tibble(
   qoq_pct = c(0.99, 0.96, 0.05, 0.62, 0.55, 1.05)
 )
 
-fit_g <- disaggregate_growth_tau_kkt(obs_growth, ann_forecasts, tau = 0.10)
+# On short snippets (< 12 quarters), "auto" safely falls back to structural defaults
+fit_g <- disaggregate_growth_tau_kkt(obs_growth, ann_forecasts, tau = "auto", anchor_weight = "auto")
 ```
 
 ### Return Value Schema
@@ -65,93 +87,72 @@ fit_g <- disaggregate_growth_tau_kkt(obs_growth, ann_forecasts, tau = 0.10)
 | Element | Columns / Fields | Description |
 | :--- | :--- | :--- |
 | `quarterly` | `year`, `quarter`, `period`, `date`, `fiscal_year`, `fiscal_quarter`, `fy_period`, `status`, `qoq_pct`, `qoq_saar_pct`, `yoy_pct`, `level_index` | Combined observed and forecast quarterly path, labeled by both calendar and fiscal quarters. For growth inputs, `level_index` is normalized to `100` in the prior fiscal year's `FQ1`. |
-| `annual_check` | `year`, `fy_label`, `target_ann_pct`, `approx_ann_pct`, `true_ann_pct`, `approx_error_pp`, `total_error_pp` | Reconciles each annual/fiscal target against the linearized Mariano–Murasawa growth (`approx_ann_pct`) and exact compounded annual-average growth (`true_ann_pct`). |
-| `diagnostics` | `method`, `tau`, `rho`, `obs_weight_energy`, `exact_years`, `effective_df`, `anchor_weight`, `lambda_d2`, `input_type`, `fy_start_quarter`, `fy_label_by`, `k_observed`, `n_forecast_quarters`, `n_forecast_years`, `carryover_y1_pct`, `sd_delta_qoq`, `max_abs_delta_qoq`, `first_jump_pp`, `max_abs_total_err_pp`, `max_abs_approx_err_pp` | Complete parameter and fit audit trail (`method = "tau_kkt"`). |
+| `annual_check` | `year`, `fy_label`, `target_ann_pct`, `true_ann_pct`, `mm_approx_ann_pct`, `mm_wedge_pp`, `total_error_pp` | Reconciles each annual/fiscal target against exact arithmetic annual-average growth (`true_ann_pct`) and audits the geometric Mariano–Murasawa approximation (`mm_approx_ann_pct`, `mm_wedge_pp`). |
+| `diagnostics` | `method`, `tau`, `rho`, `Sigma_rho`, `obs_weight_energy`, `exact_years`, `effective_df`, `anchor_weight`, `lambda_d2`, `filter_anchor`, `anchor_qoq_pct`, `exact_annual`, `full_covariance`, `rho_floor`, `k_pub`, `sqp_iterations`, `sqp_converged`, `input_type`, `fy_start_quarter`, `fy_label_by`, `k_observed`, `n_forecast_quarters`, `n_forecast_years`, `carryover_y1_pct`, `sd_delta_qoq`, `sd_delta_qoq_interior`, `max_abs_delta_qoq`, `max_abs_delta_qoq_interior`, `first_jump_pp`, `max_abs_total_err_pp`, `max_abs_mm_wedge_pp` | Complete parameter, SQP convergence, and smoothness/error audit trail (`method = "tau_kkt_sqp"`). Note that `sd_delta_qoq` measures **full-path** volatility including the observed-to-forecast transition (`first_jump_pp`). |
 
 ### Worked Examples in This Repository
 
-- **[example_imf_public_weo_qnea_disaggregation.R](example_imf_public_weo_qnea_disaggregation.R)** — Multi-economy end-to-end example pulling quarterly SA real GDP (`IMF.STA/QNEA/+`) and annual forecasts (`IMF.RES/WEO/+`) from the unauthenticated IMF SDMX 3.0 public API, with a toggle for the pre-October-2026 consistent QNEA vintage (`2026-09-30`) or latest release, producing quarterly paths and annual reconciliation overview grids.
-- **[example_india_rbi_fy_disaggregation.R](example_india_rbi_fy_disaggregation.R)** — Fully offline non-calendar financial-year example (April–March, `fy_start_quarter = 2L`) combining an embedded Indian SA real GDP snapshot with Reserve Bank of India FY2026–27 and FY2027–28 projections.
+- **[example_imf_public_weo_qnea_disaggregation.R](example_imf_public_weo_qnea_disaggregation.R)** — Multi-economy end-to-end pipeline pulling quarterly SA real GDP (`IMF.STA/QNEA/+`) and annual forecasts (`IMF.RES/WEO/+`) from the unauthenticated IMF SDMX 3.0 public API, automatically calibrating `(tau, anchor_weight)` for each economy directly from its QNEA history via `calibrate_disagg_params()`.
+- **[example_india_rbi_fy_disaggregation.R](example_india_rbi_fy_disaggregation.R)** — Fully offline April–March financial-year example (`fy_start_quarter = 2L`) combining an embedded 2004–2026 Indian SA real GDP history with automated data-driven calibration (`tau = "auto", anchor_weight = "auto"`) and Reserve Bank of India FY2026–27 / FY2027–28 projections.
 
 ---
 
-## 2. Conceptual Foundation: Why This Is an Optimization Problem
+## 2. Mathematical Formulation
 
-This section assumes no background in numerical optimization and builds the formulation step by step.
+### 2.1 Underdetermined Systems & the Tension–Curvature–Boundary Penalty
 
-### 2.1 Too Many Unknowns for Too Few Equations
-
-Suppose you have $`H = 3`$ annual forecasts (`2026–2028`) and $`k = 3`$ quarters of `2026` (`Q1–Q3`) are already observed. That leaves:
-
-- **$`n_f = 4H - k = 9`$ unknown quarterly growth rates** (`2026-Q4` through `2028-Q4`), and
-- **only $`H = 3`$ annual target equations**.
-
-Because there are far more unknowns than equations, **infinitely many** quarterly paths satisfy the three annual forecasts. One path might zigzag wildly (`+3%`, `-2%`, `+4%`, `-1%`); another glides smoothly around `+0.5%`. To select a single sensible path automatically, we define a mathematical **roughness score** and choose the path with the lowest possible score.
-
-### 2.2 Measuring Smoothness with a Quadratic Scorecard
-
-A natural way to measure roughness is to sum the *squared* quarter-to-quarter changes across the forecast horizon:
+With $`H`$ consecutive annual forecasts and $`k \in \{0, 1, 2, 3\}`$ observed quarters in Year 1, there are $`n_f = 4H - k`$ unknown quarterly log-growth rates $`\mathbf{r}_f = (r_{f,1}, \dots, r_{f,n_f})^\top`$ (where $`r_t = 100 \ln(1 + g_t / 100)`$) and only $`H`$ annual targets. To select a unique, economically realistic path, we define a three-part quadratic roughness objective:
 
 ```math
-\text{Roughness}(\mathbf{r}_f) = \sum_{t=2}^{n_f} \bigl(r_{f,t} - r_{f,t-1}\bigr)^2
+\mathcal{R}(\mathbf{r}_f) = \underbrace{\sum_{t=2}^{n_f} \bigl(r_{f,t} - r_{f,t-1}\bigr)^2}_{\text{First-difference tension }\lVert \mathbf{D}_1 \mathbf{r}_f \rVert_2^2} \;+\; \underbrace{\lambda_{d2} \sum_{t=3}^{n_f} \bigl(r_{f,t} - 2r_{f,t-1} + r_{f,t-2}\bigr)^2}_{\text{Second-difference curvature }\lambda_{d2}\lVert \mathbf{D}_2 \mathbf{r}_f \rVert_2^2} \;+\; \underbrace{w_0 \bigl(r_{f,1} - \tilde{r}_{\text{anchor}}\bigr)^2}_{\text{Filtered boundary continuity}}
 ```
 
-Squaring each step accomplishes two things:
+Each term serves a distinct structural purpose:
 
-1. **Symmetry:** An upward jump of `+1 pp` and a downward drop of `-1 pp` are penalized equally (`1`).
-2. **Preference for gradual moves:** One sharp `2 pp` jump costs $`2^2 = 4`$, whereas spreading the same change across two `1 pp` steps costs only $`1^2 + 1^2 = 2`$. Minimizing the sum of squares therefore spreads adjustments evenly over time rather than concentrating them in a single quarter.
+1. **First-difference tension ($`\lVert \mathbf{D}_1 \mathbf{r}_f \rVert_2^2`$):** Penalizes unnecessary quarter-to-quarter step volatility and prevents cubic-spline overshoot when growth levels off at a steady state.
+2. **Second-difference curvature ($`\lambda_{d2} \lVert \mathbf{D}_2 \mathbf{r}_f \rVert_2^2`$, default `1.0`):** Penalizes abrupt kinks in the *slope* of growth. Under pure first differences ($`\lambda_{d2} = 0`$), the final forecast year always front-loads 50% of its adjustment into `Q1` and flattens `Q4` toward zero slope (`Neumann boundary artifact`). Including $`\lambda_{d2} > 0`$ allows sustained accelerations and slowdowns to glide smoothly through year boundaries and the end of the horizon.
+3. **Kalman-filtered boundary continuity ($`w_0 (r_{f,1} - \tilde{r}_{\text{anchor}})^2`$, default `w0 = 0.35`, `filter_anchor = TRUE`):**
+   - Leaving $`w_0 = 0`$ severs the forecast path from observed history: Year 1 is smoothed *backward* toward Year 2 rather than *forward* from recent momentum, creating artificial boundary cliffs, counter-cyclical U-turns, and complete degeneracy when $`H = 1`$ (where a constant vector $`c\mathbf{1}`$ makes $`\lVert \mathbf{D}_1 \mathbf{r}_f \rVert_2 = \lVert \mathbf{D}_2 \mathbf{r}_f \rVert_2 = 0`$, rendering `tau` inert).
+   - Conversely, anchoring directly to the raw last observed print $`r_{\text{last}}`$ can propagate an isolated single-quarter blip into the forecast.
+   - When `filter_anchor = TRUE`, `compute_filtered_anchor()` runs a 1D diffuse-initialized local-level Kalman filter over historical log-growth rates with observation-to-state variance ratio $`\eta_{\text{anchor}} = 4\tau`$. At `tau = 0`, $`\tilde{r}_{\text{anchor}} = r_{\text{last}}`$ (exact Cholette 1984 boundary continuity); as `tau` increases, noisy single-quarter spikes in $`r_{\text{last}}`$ are automatically damped toward the underlying recent growth pace before anchoring $`r_{f,1}`$.
 
-In matrix shorthand, letting $`\mathbf{D}_1`$ be the first-difference matrix that turns $`\mathbf{r}_f`$ into the vector of adjacent changes $`(r_{f,2} - r_{f,1},\; r_{f,3} - r_{f,2},\; \dots)`$, we write $`\sum_{t=2}^{n_f} (r_{f,t} - r_{f,t-1})^2 = \mathbf{r}_f^\top \mathbf{D}_1^\top \mathbf{D}_1 \mathbf{r}_f`$.
-
-Optionally, you can also penalize:
-- the jump from the last observed quarter $`r_{\text{last}}`$ into the first forecast quarter $`r_{f,1}`$ via `anchor_weight` ($`w_0`$): $`w_0 (r_{f,1} - r_{\text{last}})^2`$ (default `0`, see Section 7);
-- curvature (changes in slope) via `lambda_d2`: $`\lambda_{d2} \sum_{t=3}^{n_f} (r_{f,t} - 2r_{f,t-1} + r_{f,t-2})^2`$ (default `0`).
-
-### 2.3 Log-Growth Points & the Mariano–Murasawa (2003) Approximation
-
-Strictly speaking, annual-average GDP growth is a nonlinear ratio of 4-quarter sums of GDP levels. To make the problem linear and solvable in one step, the function converts percentage growth rates ($`g_t`$ quarterly, $`G_Y`$ annual) into **log-growth points**:
+In matrix form, dropping the additive constant $`w_0 \tilde{r}_{\text{anchor}}^2`$:
 
 ```math
-r_t = 100 \ln\left(1 + \frac{g_t}{100}\right), \qquad R_Y = 100 \ln\left(1 + \frac{G_Y}{100}\right)
+\mathcal{R}(\mathbf{r}_f) = \mathbf{r}_f^\top \mathbf{P} \mathbf{r}_f - 2\,\mathbf{p}_0^\top \mathbf{r}_f, \qquad \mathbf{P} = \mathbf{D}_1^\top \mathbf{D}_1 + \lambda_{d2}\mathbf{D}_2^\top \mathbf{D}_2 + w_0 \mathbf{e}_1 \mathbf{e}_1^\top, \quad \mathbf{p}_0 = w_0 \tilde{r}_{\text{anchor}}\mathbf{e}_1
 ```
 
-Under the Mariano–Murasawa (2003) approximation, annual log-growth in year $`Y`$ is a symmetric, triangle-weighted sum of 7 quarterly growth rates spanning $`(Y-1)\text{Q}2`$ through $`Y\text{Q}4`$:
+Whenever $`w_0 > 0`$, $`\mathbf{P} \succ \mathbf{0}`$ is strictly positive definite for all $`n_f \ge 1`$ (including $`H = 1, k = 3`$).
+
+### 2.2 Exact Arithmetic Annual Growth vs. Mariano–Murasawa Initialization
+
+National accounts define annual-average real GDP growth in year $`h`$ from **arithmetic 4-quarter sums** of quarterly GDP levels $`L_{h,q}`$:
 
 ```math
-R_Y \approx 0.25\,r_{Y-1,2} + 0.50\,r_{Y-1,3} + 0.75\,r_{Y-1,4} + 1.00\,r_{Y,1} + 0.75\,r_{Y,2} + 0.50\,r_{Y,3} + 0.25\,r_{Y,4}
+g_h(\mathbf{r}_f) \equiv 100 \ln\left(\frac{\sum_{q=1}^{4} L_{h,q}(\mathbf{r}_f)}{\sum_{q=1}^{4} L_{h-1,q}(\mathbf{r}_f)}\right), \qquad R_{\text{target},h} = 100 \ln\left(1 + \frac{G_{\text{target},h}}{100}\right)
 ```
 
-Why these weights? Imagine GDP growing in `Q1` of year $`Y`$: that boost stays in the GDP *level* for all 4 quarters of year $`Y`$, so it gets weight `4/4 = 1.00`. A boost in `Q2` counts in 3 of the 4 quarters of year $`Y`$ (`3/4 = 0.75`), `Q3` counts in 2 (`0.50`), and `Q4` counts in only 1 (`0.25`). Symmetrically, growth late in the prior year carries over into year $`Y`$'s average level (`Q2 = 0.25`, `Q3 = 0.50`, `Q4 = 0.75`). Because the 7 weights sum to `4.0`, any constant quarterly rate $`r_t = r`$ yields $`R_Y = 4r`$, which recovers the exact compounded annual rate with **zero compounding bias**.
-
-Stacking all $`H`$ forecast years forms an $`H \times (3 + 4H)`$ matrix $`\mathbf{W}`$. Separating known observed quarters ($`\mathbf{r}_{\text{obs}}`$, length $`3 + k`$) from unknown forecast quarters ($`\mathbf{r}_f`$, length $`4H - k`$) moves everything known to the right-hand side:
+Under the Mariano–Murasawa (2003) geometric-mean approximation, $`g_h(\mathbf{r}_f)`$ is approximated by a linear triangle-weighted sum of 7 quarterly log-growth rates spanning $`(Y_h - 1)\text{Q}2`$ through $`Y_h\text{Q}4`$:
 
 ```math
-\mathbf{W}_f \mathbf{r}_f \approx \tilde{\mathbf{R}} = \mathbf{R}_{\text{target}} - \mathbf{W}_{\text{obs}} \mathbf{r}_{\text{obs}}
+g_h^{\text{MM}}(\mathbf{r}) = 0.25\,r_{h-1,2} + 0.50\,r_{h-1,3} + 0.75\,r_{h-1,4} + 1.00\,r_{h,1} + 0.75\,r_{h,2} + 0.50\,r_{h,3} + 0.25\,r_{h,4}
 ```
 
-Think of $`\tilde{R}_h`$ simply as the **remaining annual log-growth** that the unobserved forecast quarters still need to supply for year $`h`$ after accounting for the quarters already published.
+While $`g_h^{\text{MM}}`$ has zero error along constant-growth paths, intra-year level dispersion creates an arithmetic-vs.-geometric mean (AM–GM) wedge of approximately $`\frac{1}{2}[\mathrm{Var}_q(\ln L_{h,q}) - \mathrm{Var}_q(\ln L_{h-1,q})]`$, which can reach **`0.08–0.20+ pp`** following volatile crisis/rebound quarters.
 
-### 2.4 Why Late-Year Exact Matching Causes Whipsaw
-
-When `k = 3` (`FQ1–FQ3` of Year 1 are already observed), the *only* unobserved quarter left in Year 1 is `FQ4`, and its Mariano–Murasawa weight is just **`0.25`**. Consequently:
+When `exact_annual = TRUE` (the default), `solve_tau_kkt()` uses the closed-form Mariano–Murasawa linear solution as its initial iterate ($`m = 0`$) and performs **2–4 analytical-Jacobian Gauss–Newton SQP updates** on $`g_h(\mathbf{r}_f)`$. Letting $`s_{y,q} = L_{y,q} / \sum_{j=1}^4 L_{y,j}`$ denote each quarter's exact arithmetic share of year $`y`$'s GDP sum, the exact 7-band analytical Jacobian entries for row $`h`$ are:
 
 ```math
-\text{Annual change in Year 1} \approx 0.25 \times (\text{change in FQ4})
+\frac{\partial g_h}{\partial \mathbf{r}_{h,\text{window}}} = \bigl[\,s_{h-1,1},\;\; s_{h-1,1}+s_{h-1,2},\;\; s_{h-1,1}+s_{h-1,2}+s_{h-1,3},\;\; 1,\;\; s_{h,2}+s_{h,3}+s_{h,4},\;\; s_{h,3}+s_{h,4},\;\; s_{h,4}\,\bigr]
 ```
 
-Reconciling even a **`0.25 pp`** gap between the observed data and the annual forecast therefore forces `FQ4` to move by **`1.00 pp`** — a **4× amplification**. By contrast, an outer year whose 7-quarter window contains *only* unobserved forecast quarters has plenty of room to hit its annual target smoothly and exactly.
+Notice that when quarterly levels are constant ($`s_{y,q} = 0.25`$), this exact Jacobian reduces identically to the Mariano–Murasawa weights $`[0.25, 0.50, 0.75, 1.00, 0.75, 0.50, 0.25]`$. Iterating 2–4 linear KKT solves (`< 1 ms`) drives exact arithmetic annual discrepancies to machine precision (`< 1e-11 pp`).
 
-This asymmetry explains why Year 1 (and slightly Year 2 when $`k \ge 2`$) benefits from *soft* tracking slack, while purely unobserved outer years should stay *exact*.
+### 2.3 Late-Year Whipsaw & Non-Calendar Financial Years
 
-### 2.5 Non-Calendar Financial Years
+At $`k = 3`$ (`FQ1–FQ3` of Year 1 observed), `FQ4` is the sole remaining free quarter in Year 1 and carries weight $`\approx 0.25`$. Reconciling a `0.25 pp` late-year discrepancy exactly therefore forces `FQ4` to swing by `1.00 pp` ($`4\times`$ leverage).
 
-Because the Mariano–Murasawa triangle weights depend only on how many *quarters* lie inside the target year (not which calendar month begins the year), the entire method is **shift-invariant** across any 4-quarter financial year. Let $`\text{FQ}1\text{–FQ}4`$ denote the four consecutive quarters of a fiscal year:
-
-```math
-R_{\text{FY}} \approx 0.25\,r_{\text{FY}-1,\text{FQ}2} + 0.50\,r_{\text{FY}-1,\text{FQ}3} + 0.75\,r_{\text{FY}-1,\text{FQ}4} + 1.00\,r_{\text{FY},\text{FQ}1} + 0.75\,r_{\text{FY},\text{FQ}2} + 0.50\,r_{\text{FY},\text{FQ}3} + 0.25\,r_{\text{FY},\text{FQ}4}
-```
-
-The matrix $`\mathbf{W}`$, the observed-weight energies $`\lVert \mathbf{w}_{h,\text{obs}} \rVert_2^2`$, and the KKT solver are completely unchanged; only the mapping between calendar `(year, quarter)` and fiscal `(fiscal_year, fiscal_quarter)` shifts. Use `fy_start_quarter` and `fy_label_by` to specify the alignment:
+Because the 7-quarter aggregation weights depend only on fiscal-quarter position (`FQ1..FQ4`), the entire formulation is shift-invariant across any 4-quarter financial year via `fy_start_quarter` and `fy_label_by`:
 
 | `fy_start_quarter` | Fiscal Year Span | Example (`FY2026-27`) with `fy_label_by = "end"` | Same Year with `fy_label_by = "start"` |
 | :---: | :--- | :---: | :---: |
@@ -160,208 +161,70 @@ The matrix $`\mathbf{W}`$, the observed-weight energies $`\lVert \mathbf{w}_{h,\
 | `3` | Jul – Jun | `year = 2027` (`2026-Q3` – `2027-Q2`) | `year = 2026` (`2026-Q3` – `2027-Q2`) |
 | `4` | Oct – Sep | `year = 2027` (`2026-Q4` – `2027-Q3`) | `year = 2026` (`2026-Q4` – `2027-Q3`) |
 
-```r
-# April-March fiscal year example (2026-Q2 and 2026-Q3 observed -> k = 2 of FY2026-27)
-fit_fy <- disaggregate_growth_tau_kkt(
-  observed_q       = obs_apr_mar,
-  annual_forecasts = tibble::tibble(year = c(2027L, 2028L), ann_growth_pct = c(7.5, 7.0)),
-  tau              = 0.06,
-  fy_start_quarter = 2L,
-  fy_label_by      = "end"   # "start" with year = c(2026L, 2027L) gives identical output
-)
+---
+
+## 3. Full Cross-Year Error Covariance $`\boldsymbol{\Sigma}_\rho(k)`$
+
+Suppose each observed quarterly log-growth rate $`r_{\text{obs},j}`$ carries an independent unincorporated revision, rounding, or timing-mismatch term $`e_j`$ with variance $`\sigma_e^2`$, while smooth forecast innovations have variance scale $`\sigma_{\Delta q}^2`$. Defining the dimensionless noise-to-signal variance ratio:
+
+```math
+\tau \equiv \frac{\sigma_e^2}{\sigma_{\Delta q}^2}
 ```
+
+the vector of observed-quarter discrepancies entering the $`H`$ annual equations, $`\boldsymbol{\eta} = \mathbf{W}_{\text{obs}} \mathbf{e}`$, has normalized covariance matrix:
+
+```math
+\boldsymbol{\Sigma}_\rho(k) = \tau\,\mathbf{W}_{\text{obs}} \mathbf{W}_{\text{obs}}^\top + \rho_{\text{floor}}\mathbf{I}_H
+```
+
+With default `full_covariance = TRUE` and `rho_floor = 0`, the upper-left $`2 \times 2`$ entries $`(\rho_1, \rho_2, \Sigma_{\rho,12})`$ across all four observation stages $`k \in \{0, 1, 2, 3\}`$ are fixed structural constants:
+
+| Stage `k` (Observed Qs in $`Y_1`$) | Year 1 $`\rho_1 = \Sigma_{\rho,11}`$ | Year 2 $`\rho_2 = \Sigma_{\rho,22}`$ | Cross-Year $`\Sigma_{\rho,12}`$ | Year 1–2 Error Correlation | Exact Hard-Constraint Years ($`\rho_h = 0`$) |
+| :---: | :---: | :---: | :---: | :---: | :--- |
+| `k = 0` (`Y1-1 FQ4` latest) | `0.8750 τ` | `0.0000` | `0.0000` | `0.000` | Year 2 and Year 3+ |
+| `k = 1` (`Y1 FQ1` latest) | `1.8750 τ` | `0.0000` | `0.0000` | `0.000` | Year 2 and Year 3+ |
+| `k = 2` (`Y1 FQ2` latest) | `2.4375 τ` | `0.0625 τ` | `0.1875 τ` | **`0.480`** | Year 3+ |
+| `k = 3` (`Y1 FQ3` latest) | `2.6875 τ` | `0.3125 τ` | `0.4375 τ` | **`0.477`** | Year 3+ |
+
+### Why Full Covariance Matters
+
+When $`k \in \{2, 3\}`$, quarters `Y1-FQ2` and `Y1-FQ3` enter **both** Year 1 (weights `0.75, 0.50`) and Year 2 (weights `0.25, 0.50`). A `+1 pp` revision or data surprise in `Y1-FQ3` therefore shifts both annual residuals in the exact same direction with correlation **`0.477`**. Retaining the off-diagonal covariance $`\Sigma_{\rho,12}`$ allows the GLS smoother to recognize shared late-year carryover shocks coherently across the Year-1/Year-2 boundary, while rows with zero observed overlap (`Year 3+` always, and `Year 2` when $`k \le 1`$) have zero variance and are enforced as **exact equality constraints**.
+
+> [!NOTE]
+> **Behavior Across Forecast Horizons ($`H = 1`$, $`H = 2`$, $`H \ge 3`$):**
+> - **$`H \ge 3`$:** Year 3+ always have $`\rho_h = 0`$, providing exact medium-term arithmetic level anchors.
+> - **$`H = 2`$ at $`k \in \{2, 3\}`$:** Both Year 1 and Year 2 overlap observed quarters ($`\rho_1 > 0, \rho_2 > 0`$), though Year 2 remains $`8.6\times`$ to $`39\times`$ tighter than Year 1. Avoid excessively large `tau` (`> 0.5`) when $`H = 2`$ so Year 2 stays tightly pinned.
+> - **$`H = 1`$ (current-year nowcast/target only):** Regularization operates directly between the Year-1 target and the filtered boundary anchor $`w_0 > 0`$. Keep `anchor_weight > 0` (default `0.35`) whenever $`H = 1`$.
 
 ---
 
-## 3. The Normalized Variance Ratio $`\rho_h(k)`$ and Why It Matters
+## 4. Unified Dual-Regularized Saddle-Point KKT-SQP Solver
 
-The normalized variance ratio $`\rho_h(k)`$ is the heart of how the optimizer balances smoothness against annual forecast accuracy for each year $`h`$ and observation stage $`k`$.
+### 4.1 Avoiding `1 / rho` Blow-Up via Dual Regularization
 
-### 3.1 Balancing Two Competing Uncertainties
+Traditional penalized solvers invert $`\rho_h`$ (`1 / rho`) inside the primal Hessian $`\mathbf{P} + \mathbf{J}_f^\top \boldsymbol{\Sigma}_\rho^{-1} \mathbf{J}_f`$, which blows up numerically as $`\tau \to 0^+`$, fails when $`\boldsymbol{\Sigma}_\rho`$ is rank-deficient, and requires separate code paths for hard vs. soft years.
 
-Every forecasting problem with partially observed years faces two competing sources of variation:
-
-1. **Smoothness prior variance ($`\sigma_{\Delta q}^2`$):** How much you expect a genuine, smooth quarter-to-quarter change in the *forecast* growth rate ($`\Delta r_{f,t} = r_{f,t} - r_{f,t-1}`$) to vary. Smaller $`\sigma_{\Delta q}`$ means you prefer a flatter, calmer quarterly path.
-2. **Annual tracking variance ($`\sigma_{A,h}^2`$):** How much annual tracking discrepancy in forecast year $`h`$ you are willing to tolerate due to noise, revisions, or minor timing mismatches baked into the already-observed quarters. Larger $`\sigma_{A,h}`$ means you are willing to miss year $`h`$'s annual target by a wider margin rather than bend the quarterly path sharply.
-
-In statistical estimation (specifically maximum a posteriori / ridge / Kalman-style smoothing), each squared error term is weighted by the **inverse of its variance** (its *precision* — tighter, more reliable targets receive heavier weight):
+Instead, introducing dual Lagrange multipliers (shadow prices) $`\boldsymbol{\mu} \in \mathbb{R}^H`$ for **all** $`H`$ forecast years simultaneously yields a single unified $`(n_f + H) \times (n_f + H)`$ symmetric saddle-point system at each SQP step:
 
 ```math
-\text{Total cost}(\mathbf{r}_f) = \sum_{h=1}^{H} \frac{1}{\sigma_{A,h}^2}\bigl(\mathbf{w}_{h,f}^\top \mathbf{r}_f - \tilde{R}_h\bigr)^2 + \frac{1}{\sigma_{\Delta q}^2}\sum_{t=2}^{n_f}\bigl(r_{f,t} - r_{f,t-1}\bigr)^2
+\begin{bmatrix} \mathbf{P} & \mathbf{J}_f^\top \\ \mathbf{J}_f & -\boldsymbol{\Sigma}_\rho \end{bmatrix} \begin{bmatrix} \mathbf{r}_f \\ \boldsymbol{\mu} \end{bmatrix} = \begin{bmatrix} \mathbf{p}_0 \\ \tilde{\mathbf{g}} \end{bmatrix}
 ```
 
-### 3.2 Deriving $`\rho_h`$ by Rescaling the Objective
+where $`\tilde{\mathbf{g}} = \mathbf{R}_{\text{target}} - \mathbf{g}(\mathbf{r}_f^{(m)}) + \mathbf{J}_f(\mathbf{r}_f^{(m)})\mathbf{r}_f^{(m)}`$.
 
-Notice that multiplying every term in the cost function by the same positive constant $`\sigma_{\Delta q}^2`$ stretches the vertical axis of the cost surface without moving its lowest point — the winning quarterly path $`\mathbf{r}_f`$ is **identical**. Multiplying through by $`\sigma_{\Delta q}^2`$ simplifies the objective to:
+1. **Exact rows ($`[\boldsymbol{\Sigma}_\rho]_{hh} = 0`$ and off-diagonals `0`):** Row $`h`$ of the lower block reads $`\mathbf{j}_{h,f}^\top \mathbf{r}_f = \tilde{g}_h`$ — an exact linear equality constraint.
+2. **Soft & correlated rows ($`\boldsymbol{\Sigma}_\rho \succeq \mathbf{0}`$):** The dual equation $`\mathbf{J}_f \mathbf{r}_f - \boldsymbol{\Sigma}_\rho \boldsymbol{\mu} = \tilde{\mathbf{g}}`$ together with stationarity $`\mathbf{P}\mathbf{r}_f + \mathbf{J}_f^\top \boldsymbol{\mu} = \mathbf{p}_0`$ reproduces exact generalized ridge / MAP optimality without ever inverting $`\boldsymbol{\Sigma}_\rho`$.
+3. **Uniform conditioning across $`\tau \in [0, \infty)`$:** `solve_unified_kkt_linear()` applies symmetric diagonal equilibration $`\mathbf{S} = \mathrm{diag}\bigl(\max(\mathrm{diag}(\mathbf{P}), 1)^{-1/2},\; (1 + \mathrm{diag}(\boldsymbol{\Sigma}_\rho))^{-1/2}\bigr)`$, maintaining $`O(1)`$ conditioning continuously from `tau = 0` and `tau = 1e-300` through `tau = 1e8`.
+
+### 4.2 Division-Free Effective Degrees of Freedom ($`\mathrm{df}_{\text{eff}}`$)
+
+Writing $`\mathbf{M}_{12} \in \mathbb{R}^{n_f \times H}`$ for the upper-right block of the inverse saddle-point matrix, the sensitivity (generalized hat) matrix of fitted annual log-growth to annual targets is simply $`\mathbf{S}_{\text{hat}} = \mathbf{J}_f \mathbf{M}_{12}`$, yielding:
 
 ```math
-\text{Rescaled cost}(\mathbf{r}_f) = \sum_{h=1}^{H} \frac{1}{\rho_h}\bigl(\mathbf{w}_{h,f}^\top \mathbf{r}_f - \tilde{R}_h\bigr)^2 + \sum_{t=2}^{n_f}\bigl(r_{f,t} - r_{f,t-1}\bigr)^2
+\mathrm{df}_{\text{eff}} = \mathrm{tr}\bigl(\mathbf{J}_f \mathbf{M}_{12}\bigr) \in (0, H]
 ```
 
-where the **normalized variance ratio** for year $`h`$ is:
-
-```math
-\rho_h \equiv \frac{\sigma_{A,h}^2}{\sigma_{\Delta q}^2}
-```
-
-### 3.3 What $`\rho_h`$ Means Intuitively
-
-Because both numerator and denominator are measured in squared percentage points ($`\text{pp}^2`$), the units cancel out: $`\rho_h`$ is a **dimensionless exchange rate** between annual tracking slack and quarterly roughness for forecast year $`h`$.
-
-Its reciprocal, $`\omega_h = 1 / \rho_h`$, is the **weight** (stiffness of the "spring") pulling year $`h`$'s quarterly path toward its annual forecast:
-
-| Value of $`\rho_h`$ | Weight $`\omega_h = 1 / \rho_h`$ | Effect on Forecast Year $`h`$ |
-| :---: | :---: | :--- |
-| $`\rho_h = 0`$ | $`\omega_h = \infty`$ | **Hard exact constraint:** Zero linearized annual error permitted. |
-| Small $`\rho_h`$ (e.g., `0.01–0.03`) | Large (`33–100`) | **Tight soft tracking:** Strongly prioritizes matching the annual target; only slight bending relief. |
-| Moderate $`\rho_h`$ (e.g., `0.15–0.30`) | Moderate (`3.3–6.7`) | **Balanced smoothing:** Absorbs late-year whipsaw while staying close to the annual target. |
-| Large $`\rho_h`$ (e.g., `> 1.0`) | Small (`< 1.0`) | **Heavy smoothing:** Prioritizes a nearly straight line over matching year $`h`$'s annual forecast. |
-
-Notice also that the optimizer never depends on the *absolute* size of $`\sigma_{A,h}`$ or $`\sigma_{\Delta q}`$ separately — doubling both leaves $`\rho_h`$ and the entire quarterly forecast unchanged. Only their **ratio** matters.
-
-### 3.4 Deriving $`\rho_h(k) = \tau \cdot \lVert \mathbf{w}_{h,\text{obs}} \rVert_2^2`$
-
-Rather than choosing a separate $`\rho_h`$ by hand for every forecast year $`h`$ and every stage $`k`$, this method derives $`\rho_h(k)`$ from elementary probability.
-
-Suppose each *observed* quarterly growth rate $`r_{\text{obs},j}`$ contains a small independent noise, revision, or vintage-discrepancy term $`e_j`$ with variance $`\sigma_e^2`$. Because year $`h`$'s observed contribution is the weighted sum $`\sum_{j \in \text{obs}} W_{h,j}\,r_{\text{obs},j}`$, the basic rule for the variance of a weighted sum of independent errors, $`\mathrm{Var}(\sum_j c_j e_j) = \sum_j c_j^2 \mathrm{Var}(e_j)`$, immediately gives:
-
-```math
-\sigma_{A,h}^2(k) = \mathrm{Var}\left(\sum_{j \in \text{obs}} W_{h,j}\,e_j\right) = \sigma_e^2 \sum_{j \in \text{obs}} W_{h,j}^2 = \sigma_e^2\,\lVert \mathbf{w}_{h,\text{obs}} \rVert_2^2
-```
-
-Here, $`\lVert \mathbf{w}_{h,\text{obs}} \rVert_2^2 = \sum_{j \in \text{obs}} W_{h,j}^2`$ is called the **observed-weight energy** of forecast year $`h`$ (the sum of squared Mariano–Murasawa weights falling on already-observed quarters). Dividing both sides by $`\sigma_{\Delta q}^2`$ yields:
-
-```math
-\rho_h(k) = \tau \cdot \lVert \mathbf{w}_{h,\text{obs}} \rVert_2^2, \qquad \text{where} \quad \tau \equiv \frac{\sigma_e^2}{\sigma_{\Delta q}^2}
-```
-
-The exact values of $`\lVert \mathbf{w}_{h,\text{obs}} \rVert_2^2`$ across all four stages of the year are fixed constants of the Mariano–Murasawa triangle:
-
-| Observed Qs in $`Y_1`$ (`k`) | Year 1 $`\lVert \mathbf{w}_{1,\text{obs}} \rVert_2^2`$ | Year 2 $`\lVert \mathbf{w}_{2,\text{obs}} \rVert_2^2`$ | Year 3+ $`\lVert \mathbf{w}_{h,\text{obs}} \rVert_2^2`$ | Exact Hard-Constraint Years ($`\rho_h = 0`$) |
-| :---: | :---: | :---: | :---: | :--- |
-| `k = 0` (`Y1-1 Q4` latest) | `0.8750` ($`0.25^2 + 0.50^2 + 0.75^2`$) | `0.0000` | `0.0000` | Year 2 and Year 3+ |
-| `k = 1` (`Y1 Q1` latest) | `1.8750` ($`0.8750 + 1.00^2`$) | `0.0000` | `0.0000` | Year 2 and Year 3+ |
-| `k = 2` (`Y1 Q2` latest) | `2.4375` ($`1.8750 + 0.75^2`$) | `0.0625` ($`0.25^2`$) | `0.0000` | Year 3+ |
-| `k = 3` (`Y1 Q3` latest) | `2.6875` ($`2.4375 + 0.50^2`$) | `0.3125` ($`0.25^2 + 0.50^2`$) | `0.0000` | Year 3+ |
-
-### 3.5 Why $`\rho_h(k)`$ Is So Important for the Optimization Problem
-
-Structuring $`\rho_h(k)`$ this way solves four practical problems simultaneously:
-
-1. **Automatic $`k`$-adaptation:** As new quarterly data arrive during the year (`k = 0 → 3`), Year 1's $`\rho_1(k)`$ more than triples (`0.875τ → 2.6875τ`). Smoothing automatically intensifies exactly when fewer free quarters remain and the risk of a `Q4` whipsaw peaks.
-2. **Automatic horizon decay:** At `k = 3`, Year 2 overlaps with `Y1-Q2` and `Y1-Q3` (`0.25` and `0.50`), so $`\rho_2(3) = 0.3125\tau`$ is **8.6× smaller** than $`\rho_1(3) = 2.6875\tau`$. Year 2 gets a gentle shock absorber against `Y1-Q2`/`Q3` noise while remaining much more tightly pinned than Year 1.
-3. **Prevents collapse to a flat line (exact outer constraints):** Whenever *no* observed quarters fall inside a year's 7-quarter triangle window (Year 3+ always, and Year 2 when $`k \le 1`$), there is no observed noise entering that row: $`\lVert \mathbf{w}_{h,\text{obs}} \rVert_2^2 = 0`$, so $`\rho_h(k) = 0`$. The optimizer enforces those years **exactly**, anchoring the medium-term forecast level and preventing excessive smoothing from flattening the entire path into constant growth.
-4. **One interpretable knob:** Instead of hand-tuning separate weights for Year 1, Year 2, Year 3, and each stage $`k \in \{0, 1, 2, 3\}`$, you choose just **one** dimensionless parameter `tau`.
-
----
-
-## 4. How the Problem Is Solved: KKT Saddle-Point Systems Explained Simply
-
-This section walks through the exact algebra used by `solve_tau_kkt()` in plain language.
-
-### 4.1 Warm-Up: Minimizing an Unconstrained Quadratic "Bowl"
-
-In first-year calculus, to find the bottom of a smooth U-shaped curve like $`f(x) = a x^2 - 2bx`$ (with $`a > 0`$), you take the derivative, set it to zero, and solve a single linear equation:
-
-```math
-f'(x) = 2ax - 2b = 0 \quad \Longrightarrow \quad ax = b
-```
-
-The exact same idea works in multiple dimensions when we choose all $`n_f`$ forecast quarters $`\mathbf{r}_f`$ simultaneously. Because every term in our cost function is quadratic (a multidimensional "bowl"), the unique minimum sits where every partial derivative is zero — again yielding a system of linear equations.
-
-Write the smoothness penalty matrix and optional boundary anchor term as:
-
-```math
-\mathbf{P} = \mathbf{D}_1^\top \mathbf{D}_1 + w_0 \mathbf{e}_1 \mathbf{e}_1^\top + \lambda_{d2} \mathbf{D}_2^\top \mathbf{D}_2, \qquad \mathbf{p}_0 = w_0 r_{\text{last}} \mathbf{e}_1
-```
-
-where $`w_0 =`$ `anchor_weight`, $`\mathbf{e}_1 = (1, 0, \dots, 0)^\top`$ picks out the first forecast quarter $`r_{f,1}`$, and $`\mathbf{D}_2`$ is the optional second-difference matrix. Note that $`\mathbf{r}_f^\top \mathbf{P} \mathbf{r}_f - 2\mathbf{p}_0^\top \mathbf{r}_f`$ is just the matrix shorthand for the sum of squared quarterly steps (plus the optional anchor and curvature terms, dropping the constant $`w_0 r_{\text{last}}^2`$ that does not affect the minimum).
-
-### 4.2 Splitting Years into Soft ($`S`$) and Exact ($`E`$)
-
-Using the normalized variance ratios $`\rho_h(k) = \tau \lVert \mathbf{w}_{h,\text{obs}} \rVert_2^2`$, partition the forecast years into two groups:
-
-- **Soft years** $`S = \{h : \rho_h > 0\}`$, weighted by $`\boldsymbol{\Omega}_S = \mathrm{diag}(1/\rho_h)_{h \in S}`$. These act like elastic springs pulling the quarterly path toward target — they enter the objective directly and simply add $`\mathbf{W}_S^\top \boldsymbol{\Omega}_S \mathbf{W}_S`$ to the bowl's curvature matrix $`\mathbf{P}`$:
-
-  $`\displaystyle \mathbf{H} = \mathbf{P} + \mathbf{W}_S^\top \boldsymbol{\Omega}_S \mathbf{W}_S`$
-
-- **Exact years** $`E = \{h : \rho_h = 0\}`$. Because dividing by zero is impossible, we cannot put $`1/0`$ in the objective. Instead, we enforce them as strict equations that the solution *must* satisfy:
-
-  $`\displaystyle \mathbf{W}_E \mathbf{r}_f = \tilde{\mathbf{R}}_E`$
-
-The complete constrained optimization problem is therefore:
-
-```math
-\min_{\mathbf{r}_f} \; \bigl(\mathbf{W}_S \mathbf{r}_f - \tilde{\mathbf{R}}_S\bigr)^\top \boldsymbol{\Omega}_S \bigl(\mathbf{W}_S \mathbf{r}_f - \tilde{\mathbf{R}}_S\bigr) + \mathbf{r}_f^\top \mathbf{P} \mathbf{r}_f - 2\,\mathbf{p}_0^\top \mathbf{r}_f \quad \text{subject to} \quad \mathbf{W}_E \mathbf{r}_f = \tilde{\mathbf{R}}_E
-```
-
-### 4.3 Enforcing Exact Equations with Lagrange Multipliers
-
-How do you find the lowest point of a smooth bowl while staying strictly on a flat slice defined by $`\mathbf{W}_E \mathbf{r}_f = \tilde{\mathbf{R}}_E`$?
-
-You introduce one auxiliary variable $`\mu_h`$ (a **Lagrange multiplier**) for each exact year $`h \in E`$, and form the **Lagrangian**:
-
-```math
-\mathcal{L}(\mathbf{r}_f, \boldsymbol{\mu}) = \text{Objective}(\mathbf{r}_f) + 2\,\boldsymbol{\mu}^\top \bigl(\mathbf{W}_E \mathbf{r}_f - \tilde{\mathbf{R}}_E\bigr)
-```
-
-Intuitively, each $`\mu_h`$ acts like a **constraint force** (often called a *shadow price* in economics): it measures exactly how hard you have to push against the smoothness objective to force exact year $`h`$ to hit its annual target. (The factor of $`2`$ simply cancels the `2`s from differentiating squares.)
-
-Taking partial derivatives with respect to both $`\mathbf{r}_f`$ and $`\boldsymbol{\mu}`$ and setting them to zero gives the **Karush–Kuhn–Tucker (KKT) optimality conditions**:
-
-1. **Balance of forces (stationarity, $`\partial \mathcal{L} / \partial \mathbf{r}_f = \mathbf{0}`$):**
-
-   $`\displaystyle \mathbf{H}\,\mathbf{r}_f + \mathbf{W}_E^\top \boldsymbol{\mu} = \mathbf{p}_0 + \mathbf{W}_S^\top \boldsymbol{\Omega}_S \tilde{\mathbf{R}}_S`$
-
-   The internal smoothing and soft-year pulls ($`\mathbf{H}\mathbf{r}_f`$ vs. right-hand side) are balanced exactly by the exact-constraint forces ($`\mathbf{W}_E^\top \boldsymbol{\mu}`$).
-2. **Exact feasibility ($`\partial \mathcal{L} / \partial \boldsymbol{\mu} = \mathbf{0}`$):**
-
-   $`\displaystyle \mathbf{W}_E\,\mathbf{r}_f = \tilde{\mathbf{R}}_E`$
-
-   Every exact year hits its linearized Mariano–Murasawa annual target with zero error.
-
-### 4.4 The KKT Saddle-Point System
-
-Stacking those two equations into a single block matrix gives the **KKT saddle-point system**:
-
-```math
-\begin{bmatrix} \mathbf{H} & \mathbf{W}_E^\top \\ \mathbf{W}_E & \mathbf{0} \end{bmatrix} \begin{bmatrix} \mathbf{r}_f \\ \boldsymbol{\mu} \end{bmatrix} = \begin{bmatrix} \mathbf{p}_0 + \mathbf{W}_S^\top \boldsymbol{\Omega}_S \tilde{\mathbf{R}}_S \\ \tilde{\mathbf{R}}_E \end{bmatrix}
-```
-
-Three helpful facts demystify this matrix:
-
-- **Why "saddle-point"?** Because $`\mathcal{L}(\mathbf{r}_f, \boldsymbol{\mu})`$ curves *upward* like a bowl in $`\mathbf{r}_f`$ (minimizing) and is flat/opposed in $`\boldsymbol{\mu}`$ (maximizing the constraint enforcement), creating a saddle shape — reflected mathematically by the $`\mathbf{0}`$ block in the lower-right corner.
-- **Why is the answer guaranteed to be the best one?** Because the objective is strictly convex (a single upward bowl with no multiple local valleys) and the exact constraints are linear, there is **exactly one** solution $`(\mathbf{r}_f^*, \boldsymbol{\mu}^*)`$, and it is guaranteed to be the unique global minimum.
-- **Why is it so fast and reliable?** Despite solving a constrained optimization problem, the entire calculation reduces to **one single linear equation solve** — `solve(KKT, rhs)` in base R. There are no iterations, no starting guesses, no convergence failures, and machine-precision accuracy (`~1e-15`). We extract the first $`n_f`$ entries as $`\mathbf{r}_f^*`$ and discard the multipliers $`\boldsymbol{\mu}^*`$.
-
-`solve_tau_kkt()` automatically dispatches among the three special cases of this same system:
-
-- **All exact ($`S = \emptyset`$):** e.g., `tau = 0` — solves the pure KKT system (or direct `solve(W_f, R_tilde)` if $`n_f = n_h`$).
-- **Mixed hard/soft ($`E \ne \emptyset`$ and $`S \ne \emptyset`$):** the typical case for $`H \ge 3`$ (or $`H = 2, k \le 1`$) with `tau > 0`.
-- **All soft ($`E = \emptyset`$):** e.g., $`H = 1`$, or $`H = 2, k \ge 2`$ with `tau > 0` — solves $`\mathbf{H}\,\mathbf{r}_f = \mathbf{p}_0 + \mathbf{W}_S^\top \boldsymbol{\Omega}_S \tilde{\mathbf{R}}_S`$ directly.
-
-### 4.5 Effective Degrees of Freedom ($`\mathrm{df}_{\text{eff}}`$)
-
-How strongly is `tau` actually smoothing the forecasts? A clean, scale-free summary is the **effective degrees of freedom** $`\mathrm{df}_{\text{eff}}`$. Think of it as *"how many annual targets the smoother is effectively chasing"*:
-
-- Each **exact** year contributes a full `1.0` degree of freedom (it tracks 100% of a `1 pp` shift in its target).
-- Each **soft** year contributes a fraction strictly between `0` and `1` (e.g., `0.13` if smoothing absorbs 87% of a shock to that year).
-
-Writing $`\mathbf{K}_{11}`$ for the top-left $`n_f \times n_f`$ block of the inverse KKT matrix:
-
-```math
-\mathrm{df}_{\text{eff}} = \lvert E \rvert + \mathrm{tr}\bigl(\boldsymbol{\Omega}_S \mathbf{W}_S \mathbf{K}_{11} \mathbf{W}_S^\top\bigr)
-```
-
-where $`\lvert E \rvert`$ is the count of exact years and $`\mathrm{tr}(\cdot)`$ is the sum of diagonal elements. When `tau = 0`, $`\mathrm{df}_{\text{eff}} = H`$. For $`H = 3`$ and practical `tau > 0`, $`\mathrm{df}_{\text{eff}}`$ falls automatically as `k` rises from `0` to `3` while staying naturally between `2` and `3` (for example, `2.994 → 2.946 → 2.720 → 2.196` at `tau = 0.06`–`0.062` on the quick-start data).
-
-### 4.6 Edge Cases & Reading Annual Errors
-
-- **`tau = 0`:** Exact linear Mariano–Murasawa KKT solve across all years (`approx_ann_pct == target_ann_pct` to machine precision).
-- **`H = 1, k = 3`:** Only 1 forecast quarter exists, so $`\mathbf{D}_1`$ is empty; with `anchor_weight = 0`, the single unknown quarter matches the Year-1 target directly.
-- **`approx_error_pp` vs. `total_error_pp`:**
-  - `approx_error_pp = true_ann_pct - approx_ann_pct` captures only the tiny log-linearization curvature difference between the Mariano–Murasawa approximation and exact compounded annual-average GDP levels (typically `< 0.005 pp` for normal growth rates, up to `0.03–0.05 pp` during very steep multi-year growth swings).
-  - `total_error_pp = true_ann_pct - target_ann_pct` equals `approx_error_pp` plus any intentional smoothing deviation on soft years (Year 1, and Year 2 when $`k \ge 2`$).
+`solve_unified_kkt_linear()` computes $`\mathbf{r}_f`$, $`\boldsymbol{\mu}`$, and $`\mathbf{M}_{12}`$ in **one single `solve()` call**. Each exact year contributes `1.0` to $`\mathrm{df}_{\text{eff}}`$, while soft years contribute between `0` and `1` according to the fraction of target variation tracked versus smoothed.
 
 ---
 
@@ -371,166 +234,123 @@ where $`\lvert E \rvert`$ is the count of exact years and $`\mathrm{tr}(\cdot)`$
 
 | Argument | Default | Description |
 | :--- | :--- | :--- |
-| `observed_q` | *(required)* | Data frame/tibble with `year`, `quarter`, and `value` (levels) or `qoq_pct` (growth %). Contiguous, no duplicates, ending in `k in 0:3` of the first forecast year. |
+| `observed_q` | *(required)* | Data frame/tibble with `year`, `quarter`, and `value` (strictly positive levels `> 0`) or `qoq_pct` (growth `% > -100`). Must be contiguous from `(Y1-1)FQ1` through the last observed quarter (`k in 0:3`). Earlier ancient gaps are trimmed automatically to the latest contiguous run. |
 | `annual_forecasts` | *(required)* | Data frame/tibble with consecutive integer `year` and numeric `ann_growth_pct > -100`. |
-| `tau` | `0.10` | Single finite number $`\ge 0`$. Structural noise-to-signal ratio $`\sigma_e^2 / \sigma_{\Delta q}^2`$. Set `0` for exact linear KKT. |
-| `anchor_weight` | `0` | Single finite number $`\ge 0`$. Weight on $`(r_{f,1} - r_{\text{last}})^2`$ tying the first forecast quarter to the last observed quarter. |
-| `lambda_d2` | `0` | Single finite number $`\ge 0`$. Optional second-difference (curvature) penalty relative to first differences. |
-| `input_type` | `"auto"` | `"auto"` (prefers `value` if both columns exist), `"level"`, or `"growth"`. |
-| `annualized` | `FALSE` | If `TRUE` and input is growth rates, converts SAAR % to quarterly % via $`(1 + g/100)^{1/4} - 1`$. |
+| `tau` | `0.05` | Finite number $`\ge 0`$, or `"auto"` to estimate directly from `observed_q` via `calibrate_disagg_params()`. Set `0` for exact target matching across all years. |
+| `anchor_weight` | `0.35` | Finite number $`\ge 0`$, or `"auto"` to calibrate from historical quarterly persistence via `calibrate_disagg_params()`. Keep `> 0` for smooth boundary hand-offs and $`H = 1`$ forecasts. |
+| `lambda_d2` | `1.0` | Finite number $`\ge 0`$. Second-difference curvature penalty relative to unit first-difference tension. |
+| `filter_anchor` | `TRUE` | If `TRUE`, filters historical log-growth rates via a 1D local-level Kalman filter (`eta = 4 * tau`) to damp single-quarter blips in $`\tilde{r}_{\text{anchor}}`$ (reduces to raw $`r_{\text{last}}`$ at `tau = 0`). |
+| `exact_annual` | `TRUE` | If `TRUE`, runs 2–4 damped Gauss–Newton SQP iterations so exact years match true arithmetic 4-quarter level sums to `< 1e-11 pp`. |
+| `full_covariance` | `TRUE` | If `TRUE`, retains off-diagonal cross-year error covariance in $`\tau \mathbf{W}_{\text{obs}} \mathbf{W}_{\text{obs}}^\top`$. |
+| `rho_floor` | `0` | Finite number $`\ge 0`$. Optional diagonal variance-ratio floor added to all forecast years (e.g., for coarse rounding or SA-vs.-NSA annual wedges). |
+| `k_pub` | `NULL` | Optional integer in `0:3` giving the observation stage when `annual_forecasts` was published. Leave `NULL` when vintages are not tracked. |
+| `input_type` | `"auto"` | `"auto"` (prefers `value` if present), `"level"`, or `"growth"`. |
+| `annualized` | `FALSE` | If `TRUE` and input is growth rates, converts SAAR % to non-annualized quarterly %. |
 | `fy_start_quarter` | `1L` | Calendar quarter in `1:4` starting each financial year (`1 = Jan–Dec`, `2 = Apr–Mar`, `3 = Jul–Jun`, `4 = Oct–Sep`). |
-| `fy_label_by` | `"end"` | Labeling convention for `annual_forecasts$year`: `"end"` (e.g., `2027` = Apr 2026 – Mar 2027) or `"start"` (e.g., `2026` = Apr 2026 – Mar 2027). Ignored when `fy_start_quarter == 1L`. |
+| `fy_label_by` | `"end"` | Convention for `annual_forecasts$year`: `"end"` or `"start"` (ignored when `fy_start_quarter == 1L`). |
+| `warn_seasonality` | `TRUE` | Warns if `observed_q` (with $`\ge 12`$ growth observations) shows strong residual seasonality (`acf4 > 0.55`, `acf4 > acf1 + 0.25`, and seasonal $`R^2 > 0.50`$), indicating likely non-seasonally adjusted data. |
 
-### Supporting Calibration & Diagnostic Helpers
+### Vintage-Free Calibration & Diagnostic Helpers
 
-All four helpers also accept `fy_start_quarter = 1L` and `fy_label_by = "end"` so tuning, L-curves, and cross-country volatility ratios align consistently on the same fiscal calendar:
-
-- **`sweep_tau_tradeoff(observed_q, annual_forecasts, tau_grid, ...)`**
-  Evaluates `disaggregate_growth_tau_kkt()` across `tau_grid` (default `c(0, 10^seq(-3, 0.5, length.out = 30L))`) and returns `tau`, `rho_y1`, `rho_y2`, `effective_df`, `sd_delta_qoq`, `max_abs_delta_qoq`, `first_jump_pp`, `y1_error_pp`, `max_outer_error_pp`, and `max_abs_total_err_pp` for L-curve inspection.
-- **`calibrate_benchmark_tau_by_y1_error(observed_q, annual_forecasts, target_y1_err_pp, interval = c(1e-4, 5), ...)`**
-  Uses `stats::uniroot()` to find the `tau` whose maximum `|Year-1 error|` across `k = 0..k_obs` equals `target_y1_err_pp`. Raises an informative error showing the achievable `[lo_err, hi_err]` range when `target_y1_err_pp` exceeds the flat-path ceiling (or falls below the `interval` minimum).
-- **`compute_economy_volatility_stats(quarterly_history, ...)`**
-  Computes scale-free relative volatility $`V_i = \text{vol}(\Delta q_i) / \text{vol}(\Delta G_i)`$ and consecutive-pair lag-1 autocorrelation `acf1_q` (default `scale_method = "mad"`, `acf_method = "auto"` → Spearman for MAD/IQR and Pearson for SD). Abnormal calendar years (default `exclude_years = c(2020L, 2021L)`) are dropped *after* computing growth rates and *before* taking differences or lag pairs; any fiscal year overlapping an excluded calendar year is also excluded from annual volatility so rebound jumps never leak into estimates.
-- **`calibrate_tau_cross_country(quarterly_history, benchmark_economy = "USA", tau_bench = 0.0615, ...)`**
-  Scales `tau_bench` across multiple economies via $`\tau_i = \tau_{\text{bench}} \cdot \mathrm{clamp}\bigl((V_i / V_{\text{bench}})^{\text{power}}, m_{\min}, m_{\max}\bigr)`$ (default `power = 1`, `multiplier_bounds = c(0.25, 4)`, `w0_bench = 0`).
-
-**Input validation:** All functions reject non-contiguous observed quarters, duplicate `(year, quarter)` rows, `fy_start_quarter` outside `1:4`, `k = 4` (full first forecast year already observed), missing prior-FY `FQ1` level or `FQ2..last` growth, non-consecutive forecast years, `ann_growth_pct <= -100`, and negative or non-finite values of `tau`, `anchor_weight`, and `lambda_d2`.
+- **`sweep_tau_tradeoff(observed_q, annual_forecasts, tau_grid, ...)`**  
+  Evaluates `disaggregate_growth_tau_kkt()` across `tau_grid` and returns full-path `sd_delta_qoq`, `sd_delta_qoq_interior`, `first_jump_pp`, `effective_df`, `y1_error_pp`, and `max_outer_error_pp` for L-curve inspection.
+- **`calibrate_tau_by_shock_absorption(target_absorption = 0.85, n_years = 3L, k_ref = 3L, ...)`**  
+  Deterministically solves for the `tau` at which the KKT operator absorbs `target_absorption` $`\in (0, 1)`$ of a Year-1 discrepancy at stage `k_ref` (and reports the implied `first_fq_leverage` multiplier vs. `4.0x` exact). Strictly monotone, dataset-independent, and immune to flat-path bracketing failures.
+- **`estimate_quarterly_noise_stats(quarterly_history, economy_col = NULL, exclude_years = c(2020L, 2021L), ...)`**  
+  Decomposes historical quarterly GDP growth into a persistent multi-quarter cyclical component ($`\phi_{\text{cycle}} \in [0.65, 0.98]`$) and sub-annual irregular noise via 1D Kalman profile MLE (masking excluded crisis years natively as `NA` without losing adjacent fiscal years). Returns `eta_irreg` ($`\hat{\sigma}_{\text{irreg}}^2 / \hat{\sigma}_{\Delta q}^2`$ on the squared variance scale), Spearman `acf1_q`, `acf4_q`, and `is_seasonal`.
+- **`calibrate_disagg_params(quarterly_history, economy_col = NULL, benchmark_economy = NULL, target_absorption = 0.85, ...)`**  
+  Recommends `(tau, anchor_weight, lambda_d2)` for a single economy or multi-country panel from historical quarterly series alone — scaling `tau` on the squared variance scale `eta_irreg` and mapping `acf1_q` smoothly onto `w0_range = c(0.15, 0.65)`.
 
 ---
 
-## 6. Understanding and Calibrating `tau`
+## 6. Parameter Calibration Guide (Without Vintage Tracking)
 
-### 6.1 Structural Meaning
+In many production databases, you only observe the **latest quarterly national accounts series** and the **latest annual forecast table**, without historical revision triangles or timestamps recording which quarterly release was available when each annual forecast was finalized. The calibration framework below requires **zero vintage tracking**.
 
-```math
-\tau = \frac{\sigma_e^2}{\sigma_{\Delta q}^2}
+### 6.1 Summary of Parameters & Defaults
+
+| Parameter | Default | Practical Range | Structural Role & When to Adjust |
+| :--- | :---: | :---: | :--- |
+| **`tau`** | **`0.05`** | `0.02 – 0.15` | **Late-year shock damping.** Controls how much of a Year-1 (and minor Year-2) discrepancy is absorbed rather than forced into remaining quarters. Raise (`0.08–0.15`) for noisy quarterly accounts or stale annual forecasts; lower (`0.01–0.03`) when annual forecasts were just updated to match the latest quarterly release. |
+| **`anchor_weight`** | **`0.35`** | `0.15 – 0.65` | **Boundary momentum link ($`w_0`$).** Ties $`r_{f,1}`$ to the Kalman-filtered recent pace $`\tilde{r}_{\text{anchor}}`$. Use `0.15–0.25` for choppy/mean-reverting economies (`acf1_q <= 0.1`) and `0.40–0.65` for smooth, persistent business-cycle economies (`acf1_q >= 0.4`). Always keep `> 0` if $`H = 1`$ forecasts can occur. |
+| **`lambda_d2`** | **`1.0`** | `0.5 – 2.0` | **Curvature / trend preservation.** Prevents terminal-year flattening on accelerating or slowing trajectories without causing steady-state overshoot. Rarely needs changing from `1.0` (`2.0` for strongly trending emerging markets; `0.5` for rapid mean-reversion to flat potential growth). |
+| **`rho_floor`** | **`0`** | `0` or `0.001 – 0.01` | **Outer-year slack floor.** Keep `0` when outer years (`Year 3+`) must hit published annual targets to exact arithmetic precision. Set a small positive value (e.g. `0.002–0.005`) only if published targets are coarsely rounded or defined on an NSA basis that differs from SA annual sums due to working-day/leap-year effects. |
+
+### 6.2 Universal Shock-Absorption Reference Table (`k = 3, H = 3, anchor_weight = 0.35, lambda_d2 = 1.0`)
+
+Because `tau` acts through a linear KKT operator, its damping effect on a unit `1.00 pp` late-year (`k = 3`) Year-1 discrepancy is universal across datasets:
+
+| `tau` | $`\rho_1`$ (`k=3`) | $`\rho_2`$ (`k=3`) | Cross-Cov $`\Sigma_{\rho,12}`$ | Year-1 Shock Absorbed | `Q4` Move per `1 pp` Discrepancy | `eff. df` | Qualitative Regime |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `0.000` | `0.000` | `0.000` | `0.000` | `0.0%` (exact) | **`+4.000 pp`** | `3.000` | Pure exact match (full $`4\times`$ whipsaw) |
+| `0.010` | `0.027` | `0.003` | `0.004` | `51.7%` | `+1.931 pp` | `2.490` | Tight annual tracking |
+| `0.020` | `0.054` | `0.006` | `0.009` | `68.5%` | `+1.260 pp` | `2.324` | Mild late-year damping |
+| `0.035` | `0.094` | `0.011` | `0.015` | `79.6%` | `+0.817 pp` | `2.215` | Balanced (~80% absorption) |
+| **`0.050`** | **`0.134`** | **`0.016`** | **`0.022`** | **`85.1%`** | **`+0.597 pp`** | **`2.160`** | **Recommended default (~85% absorption)** |
+| `0.080` | `0.215` | `0.025` | `0.035` | `90.5%` | `+0.378 pp` | `2.105` | Strong late-year smoothing |
+| `0.100` | `0.269` | `0.031` | `0.044` | `92.5%` | `+0.299 pp` | `2.085` | Heavy smoothing (noisy accounts) |
+| `0.200` | `0.537` | `0.062` | `0.088` | `96.8%` | `+0.129 pp` | `2.041` | Very heavy damping |
+
+> [!IMPORTANT]
+> **Why post-fix `tau` (`0.05`) is roughly half the unanchored `tau` (`0.10`):**  
+> Including boundary continuity (`anchor_weight = 0.35`) and curvature stiffness (`lambda_d2 = 1.0`) naturally stiffens the quarterly spline against sharp `Q4` bends. As a result, **`tau = 0.05`** under the upgraded architecture achieves the same ~85% shock absorption (`+0.60 pp` `Q4` move vs. `+4.00 pp` unregularized) that previously required `tau = 0.10` under `anchor_weight = 0, lambda_d2 = 0`. If you increase `anchor_weight` or `lambda_d2`, always use `calibrate_tau_by_shock_absorption()` to read off the corresponding `tau`.
+
+### 6.3 Four Vintage-Free Calibration Workflows
+
+#### Workflow 1: Policy Rule via Target Late-Year Q4 Leverage (`calibrate_tau_by_shock_absorption()`)
+The simplest, zero-data way to choose `tau` is to specify how much `Q4` movement you are willing to tolerate at `k = 3` per `1.00 pp` discrepancy between published `Q1–Q3` data and the annual forecast:
+
+- To cut the `4.0x` exact whipsaw to **`~0.8x`** (`80%` shock absorption): `target_absorption = 0.80` → **`tau = 0.036`**.
+- To cut the `4.0x` exact whipsaw to **`~0.6x`** (`85%` shock absorption): `target_absorption = 0.85` → **`tau = 0.050`**.
+- To cut the `4.0x` exact whipsaw to **`~0.4x`** (`90%` shock absorption): `target_absorption = 0.90` → **`tau = 0.076`**.
+
+```r
+cal <- calibrate_tau_by_shock_absorption(
+  target_absorption = 0.85,
+  n_years           = 3L,
+  k_ref             = 3L,
+  anchor_weight     = 0.35,
+  lambda_d2         = 1.0
+)
+cal$tau                # 0.0497
+cal$first_fq_leverage  # 0.600 (vs. 4.000 at tau = 0)
 ```
 
-`tau` compares two quantities in the same units:
-- **Numerator ($`\sigma_e^2`$):** Expected variance of per-quarter noise, revision risk, or minor vintage mismatch in the observed quarterly series.
-- **Denominator ($`\sigma_{\Delta q}^2`$):** Expected variance of a genuine quarter-to-quarter change in the smooth forecast growth path.
+Because this mapping depends strictly on the linear KKT geometry rather than a single empirical forecast residual, it **never fails or misfires** when actuals and forecasts happen to align closely in a given quarter.
 
-- **Small `tau` (`0.01–0.03`):** High trust in observed quarters; forecast growth bends hard to chase the Year-1 annual target.
-- **Moderate `tau` (`0.05–0.15`):** Practical working zone; removes most late-year whipsaw while keeping Year 1 close to target and Year 2 nearly exact.
-- **Large `tau` (`> 0.50`):** Diminishing returns on Year-1 smoothing while loosening Year 2 (since $`\rho_2 = 0.3125\tau`$ at `k = 3`).
+#### Workflow 2: Automated Data-Driven Calibration from Quarterly History (`calibrate_disagg_params()`)
+When you have 3+ years ($`\ge 12`$ non-crisis quarters) of historical quarterly SA real GDP — either for a single economy or a multi-country panel — `calibrate_disagg_params()` tunes both `tau` and `anchor_weight` automatically without needing vintage history:
 
-### 6.2 Universal Shock-Absorption Reference Table (`k = 3, H = 3, anchor_weight = 0`)
+1. **Separates sub-annual irregular noise from business-cycle signal:** Fits a Huber-robustified 1D state-space model ($`r_t = \mu + x_t + e_t`$ with persistent cycle $`\phi_{\text{cycle}} \in [0.65, 0.98]`$) via grid-initialized `L-BFGS-B` Kalman profile MLE, treating excluded crisis years (`exclude_years = c(2020L, 2021L)`) natively as missing observations so no surrounding fiscal years are lost.
+2. **Scales `tau` directly on the squared variance scale (order- and panel-invariant):** Uses $`\hat{\eta}_i = \hat{\sigma}_{\text{irreg},i}^2 / \hat{\sigma}_{\Delta q,i}^2`$. By default (`benchmark_economy = NULL`), every economy — whether calibrated standalone or inside a multi-country panel — receives `tau_i = clamp(mismatch_share * eta_irreg_i, 0.01, 0.25)` (`mismatch_share = 0.025`), so adding or dropping peers never alters an economy's parameters. (Optionally, passing `benchmark_economy = "USA"` anchors `tau_base` on that benchmark and scales peers by `clamp(eta_i / eta_bench, 0.25, 4.0)`.)
+3. **Adapts `anchor_weight` to quarterly persistence:** Maps outlier-resistant Spearman lag-1 autocorrelation `acf1_q` linearly onto `w0_range = c(0.15, 0.65)`:
+   - Choppy / mean-reverting series (`acf1_q <= 0`) stay at the safe positive floor `w0 = 0.15` (anchored to the Kalman-filtered local mean rather than raw $`r_{\text{last}}`$, preserving $`H = 1`$ well-posedness without chasing noise).
+   - Highly persistent series (`acf1_q ~ 0.6`) receive `w0 ~ 0.45`, ensuring smooth momentum hand-offs out of the latest observed quarter.
 
-Because the linear system depends only on `W` and `tau`, the percentage of a pure `1.00 pp` Year-1 target shock ($`\tilde{\mathbf{R}} = (1, 0, 0)^\top`$) absorbed as Year-1 residual is identical for every dataset:
+```r
+# Multi-economy panel calibration (independent per economy, no vintages needed)
+params_panel <- calibrate_disagg_params(
+  quarterly_history = q_panel_df,          # columns: country_code, year, quarter, value
+  economy_col       = "country_code",
+  exclude_years     = c(2020L, 2021L)
+)
 
-| `tau` | $`\rho_1`$ (`k=3`) | $`\rho_2`$ (`k=3`) | Shock Absorbed $`\phi_1(\tau)`$ | Year-2 Leakage | `eff. df` | `Q4` Move per `1 pp` Shock |
-| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `0.000` | `0.000` | `0.000` | `0.000` (exact) | `0.0000` | `3.000` | `+4.000 pp` |
-| `0.010` | `0.027` | `0.003` | `0.398` | `0.0047` | `2.602` | `+2.409 pp` |
-| `0.020` | `0.054` | `0.006` | `0.569` | `0.0068` | `2.430` | `+1.724 pp` |
-| `0.050` | `0.134` | `0.016` | `0.767` | `0.0091` | `2.231` | `+0.932 pp` |
-| `0.100` | `0.269` | `0.031` | `0.868` | `0.0103` | `2.130` | `+0.529 pp` |
-| `0.150` | `0.403` | `0.047` | `0.907` | `0.0108` | `2.089` | `+0.371 pp` |
-| `0.200` | `0.537` | `0.062` | `0.929` | `0.0110` | `2.067` | `+0.286 pp` |
-| `0.500` | `1.344` | `0.156` | `0.970` | `0.0115` | `2.022` | `+0.122 pp` |
-| `1.000` | `2.688` | `0.312` | `0.984` | `0.0115` | `2.000` | `+0.064 pp` |
-
-At **`tau = 0.05`–`0.10`**, the smoother absorbs **77%–87%** of a pure Year-1 shock, leaks only **~1%** into Year 2, and leaves `eff. df` right around **`2.13–2.23`**. Pushing past `tau = 0.50` barely changes Year 1 while steadily giving Year 2 more slack to drift.
-
-### 6.3 Four Ways to Calibrate `tau`
-
-1. **Rule of thumb + L-curve check (recommended for a single series):**
-   Start in **`[0.05, 0.10]`**, run `sweep_tau_tradeoff()`, and plot `max_abs_total_err_pp` (horizontal axis) against `sd_delta_qoq` (vertical axis). A well-chosen `tau` sits near the "elbow" where large reductions in volatility have already been captured without sliding far out onto the flat right tail.
-
-2. **Benchmark Year-1 error tolerance (`calibrate_benchmark_tau_by_y1_error()`):**
-   Set `target_y1_err_pp` to the largest Year-1 discrepancy you consider tolerable on a clean reference series (for example, `0.10 pp` or roughly `0.15–0.20 × SD` of historical quarterly growth, excluding extreme crisis years):
-
-   ```r
-   sol <- calibrate_benchmark_tau_by_y1_error(
-     observed_q       = obs_levels,
-     annual_forecasts = ann_forecasts,
-     target_y1_err_pp = 0.10,
-     anchor_weight    = 0
-   )
-   # On the quick-start data: tau_bench = 0.0444 (worst stage k = 3)
-   ```
-
-   > [!WARNING]
-   > **Beware the flat-path ceiling at `k = 3`.** Because `Q4` enters Year 1's annual average with weight `0.25`, even a completely flat forecast (`tau → ∞`) produces a finite maximum Year-1 deviation. On the quick-start example above, the flat-path asymptote is **`0.1401 pp`** (`SD(Δq/q) = 0`, `eff. df = 1.000`, `2027 err = +0.0508 pp`):
-   > - Targeting `0.10 pp` sits comfortably below the ceiling and yields a clean **`tau = 0.0444`**.
-   > - Targeting anything *above* `0.1401 pp` is mathematically impossible and raises an error.
-   > - Targeting *just below* `0.1401 pp` (say `0.135 pp`) forces `tau` to explode into the double digits, flattening the entire forecast and unnecessarily loosening Year 2.
-
-3. **Multi-economy relative-volatility scaling (`calibrate_tau_cross_country()`):**
-   When disaggregating a panel of economies, calibrate `tau_bench` once on a clean benchmark economy, then scale for each economy $`i`$ using its historical ratio of quarterly choppiness to annual growth swings, $`V_i = \text{MAD}(\Delta q_i) / \text{MAD}(\Delta G_i)`$:
-
-   $`\displaystyle \tau_i = \tau_{\text{bench}} \cdot \mathrm{clamp}\left(\frac{V_i}{V_{\text{bench}}},\; 0.25,\; 4\right)`$
-
-   Using first differences ($`\Delta q`$ and $`\Delta G`$) removes slow structural trend shifts, and using `MAD` (median absolute deviation) protects against isolated outliers. Economies whose quarterly GDP bounces wildly relative to annual swings get a higher `tau` (stronger Year-1 damping); smoother economies get a lower `tau` (tighter annual tracking).
-
-   *Why not solve `|Year-1 error| = target` independently for every economy in a panel?* Two reasons:
-   - **Infeasibility:** Any economy with `k < 3` cannot be evaluated at `k = 3`, and any economy whose observed quarters already align closely with its annual target will hit its flat-path ceiling well below the error target.
-   - **Overfitting one-off gaps:** When a single economy has a large temporary gap between late-year releases and an outdated annual forecast, forcing a small fixed Year-1 error drives `tau` near `0`, reproducing the very `Q4` whipsaw you wanted to smooth away.
-
-4. **Single uniform `tau` across a panel:**
-   For maximum simplicity and transparency, apply one shared `tau` (e.g., `0.06` or `0.10`) to every economy. Because $`\rho_h(k) = \tau \lVert \mathbf{w}_{h,\text{obs}} \rVert_2^2`$, partial-year $`k`$-adaptation and exact outer years still operate automatically.
-
----
-
-## 7. Understanding and Calibrating `anchor_weight` ($`w_0`$)
-
-### 7.1 What `anchor_weight` Does
-
-`anchor_weight` ($`w_0 \ge 0`$) adds one extra term to the smoothness penalty:
-
-```math
-w_0 \cdot \bigl(r_{f,1} - r_{\text{last}}\bigr)^2
+# Single-economy calibration (or pass tau = "auto", anchor_weight = "auto" directly)
+params_single <- calibrate_disagg_params(obs_history_df)
+fit_auto <- disaggregate_growth_tau_kkt(obs_history_df, ann_forecasts, tau = "auto", anchor_weight = "auto")
 ```
 
-When **`anchor_weight = 0`** (the function's default), quarter-to-quarter volatility is penalized strictly *inside* the forecast horizon — the step between the last observed quarter $`r_{\text{last}}`$ and the first forecast quarter $`r_{f,1}`$ is completely unconstrained.
+#### Workflow 3: Visual L-Curve Check on Key Series (`sweep_tau_tradeoff()`)
+To verify parameter behavior visually on an important forecast round, sweep `tau` and inspect **full-path** `sd_delta_qoq` (vertical axis, which includes `first_jump_pp`) against `abs(y1_error_pp)` (horizontal axis):
 
-Setting `anchor_weight > 0` adds a spring pulling $`r_{f,1}`$ toward $`r_{\text{last}}`$:
-- `w0 = 0.20` gives that boundary link 20% of the stiffness of an interior forecast step.
-- `w0 = 1.00` treats the observed-to-forecast step identically to an interior step between two forecast quarters.
+```r
+lcurve <- sweep_tau_tradeoff(obs_levels, ann_forecasts)
+```
 
-### 7.2 Concrete Effect on the Quick-Start Example (`tau = 0.10`)
+Choose `tau` near the "elbow" where the steep drop in `sd_delta_qoq` and `first_jump_pp` flattens out — typically right inside **`[0.03, 0.08]`**.
 
-On the quick-start data (where `2026-Q3` surged to `+1.05%`), increasing `anchor_weight` visibly pulls `2026-Q4` upward — but at a cost to both annual reconciliation and interior smoothness:
-
-| `anchor_weight` (`w0`) | `eff. df` | `2026-Q4` q/q | Boundary Jump | Forecast `SD(Δq/q)` (pp) | Annual Errors: `(2026, 2027, 2028)` (pp) |
-| :---: | :---: | :---: | :---: | :---: | :---: |
-| **`0.00`** (default) | `2.130` | `+0.420%` | `0.626 pp` | `0.0314` | `(+0.1167, -0.0028, -0.0002)` |
-| `0.20` | `2.116` | `+0.484%` | `0.563 pp` | `0.0029` | `(+0.1331, -0.0019, +0.0001)` |
-| `1.00` | `2.079` | `+0.647%` | `0.400 pp` | `0.0724` | `(+0.1751, +0.0005, +0.0008)` |
-
-Notice the instructive pitfall at `w0 = 1.00`: anchoring hard to a strong `2026-Q3` print drags `2026-Q4` up to `+0.647%`, forcing the rest of the forecast path to decelerate *more* sharply afterward — **more than doubling** interior forecast volatility (`0.0314` → `0.0724 pp`) while inflating the 2026 annual error by 50% (`+0.117` → `+0.175 pp`).
-
-### 7.3 Why `anchor_weight = 0` Is Recommended by Default
-
-1. **Avoids chasing transitory noise and mean reversion:** Single-quarter GDP prints frequently contain temporary spikes, weather/strike effects, or measurement noise. Pulling $`r_{f,1}`$ toward a noisy or mean-reverting $`r_{\text{last}}`$ propagates a temporary blip straight into the forecast.
-2. **Protects Year-1 tracking:** Whenever $`r_{\text{last}}`$ diverges from the annual forecast pace, anchoring fights directly against the Year-1 annual target and pushes up the flat-path ceiling.
-3. **Avoids two-parameter coupling:** With `w0 = 0`, you calibrate only `tau` — there is no interaction between `tau` and `w0`.
-
-### 7.4 When `anchor_weight = 0` May Be Questionable
-
-Using `anchor_weight = 0` can produce an uncomfortably sharp step between $`r_{\text{last}}`$ and $`r_{f,1}`$ when **all three** of the following hold:
-- The economy exhibits **strong positive quarterly persistence** (a high quarter tends to be followed by another high quarter, rather than reverting).
-- The latest observed quarter is judged to reflect a **genuine cyclical turning point** rather than transitory noise or a vintage gap.
-- You require a visually smooth transition out of the latest historical quarter (for example, in a near-term outlook chart).
-
-### 7.5 How to Calibrate `anchor_weight` (If You Enable It)
-
-| Range | Interpretation | Typical Role |
-| :---: | :--- | :--- |
-| **`0.00`** | Completely unanchored. | **Default** — simplest, cleanest, robust against noise and mean reversion. |
-| **`0.10 – 0.30`** | Mild boundary pull (10%–30% of an interior link). | Reasonable compromise for persistent, low-noise series when smoother hand-offs are needed. |
-| **`1.00`** | Full interior-equivalent weight. | Generally too strong; risks distorting Year-1 targets and creating rebound swings inside the forecast. |
-
-Follow three guardrails whenever `anchor_weight > 0`:
-
-1. **Check quarterly persistence first (`Spearman acf1 > 0`):** Never anchor a series whose quarterly growth rates have zero or negative lag-1 autocorrelation (mean-reverting series should always stay at `w0 = 0`). Use **Spearman** rank autocorrelation rather than Pearson so isolated outlier quarters cannot flip the sign.
-2. **Scale inversely with volatility across economies:** In a panel, noisier economies deserve a *larger* `tau` (more Year-1 damping) and a *smaller* `w0` (less trust in the latest single print). Setting `w0_bench` in `(0, 1)` inside `calibrate_tau_cross_country(..., w0_bench = 0.20, gate_w0_by_acf1 = TRUE)` applies a bounded inverse odds-ratio rule automatically:
-
-   $`\displaystyle w_{0,i}^{\text{raw}} = \frac{1}{1 + \frac{1 - w_{0,\text{bench}}}{w_{0,\text{bench}}}\left(\frac{V_i}{V_{\text{bench}}}\right)^{\text{power}}} \in (0, 1)`$
-
-   and automatically sets `anchor_weight = 0` whenever `acf1_q <= 0`.
-3. **Recalibrate `tau` jointly with `w0`:** Because `anchor_weight > 0` already restricts how much $`r_{f,1}`$ can move, keeping an unanchored `tau` fixed after turning on `w0` will raise `|Year-1 error|`. Always re-run `calibrate_benchmark_tau_by_y1_error()` or `sweep_tau_tradeoff()` with your chosen `anchor_weight`.
-
-### Bottom Line
-
-Start with **`anchor_weight = 0`** and **`tau` in `[0.05, 0.10]`** (or volatility-scaled `tau_i` across a panel). Only introduce a mild `anchor_weight` in `[0.10, 0.25]` — gated by `Spearman acf1 > 0` and paired with a fresh `tau` calibration — if persistent series show jarring, economically implausible jumps at the observed-to-forecast boundary.
+#### Workflow 4: Simulation Backtest on Historical Quarterly Series (Optional Validation)
+Even without archived annual forecast vintages, you can benchmark candidate `(tau, anchor_weight, lambda_d2)` settings on your own historical quarterly GDP data:
+1. Loop over historical non-crisis years $`Y`$ (e.g., `2012–2019` and `2023–2025`) and stages $`k \in \{1, 2, 3\}`$.
+2. Compute true realized annual growth rates $`(G_Y, G_{Y+1}, G_{Y+2})`$ from the quarterly series, and inject synthetic Year-1 forecast/vintage noise $`\delta_Y \sim \mathcal{N}(0, \sigma_{\text{gap}}^2)`$ reflecting your system's typical update lag (e.g., $`\sigma_{\text{gap}} = 0.15\text{ pp}`$ if annual forecasts refresh quarterly; $`\sigma_{\text{gap}} = 0.30\text{ pp}`$ if annual forecasts only refresh semi-annually).
+3. Disaggregate $`(G_Y + \delta_Y, G_{Y+1}, G_{Y+2})`$ given quarters through $`(Y, k)`$ and select the `(tau, anchor_weight)` minimizing RMSE against the realized quarterly growth rates $`q_{Y, k+1..4}`$.

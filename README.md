@@ -1,13 +1,13 @@
 # disagg-annual-forecasts
 
-Self-contained tidyverse R implementation of the structural `tau`-KKT annual-to-quarterly GDP growth forecast disaggregation method using the Mariano–Murasawa (2003) triangle-weight approximation, with support for partial first-year observations ($`k \in \{0, 1, 2, 3\}`$) and non-calendar financial years.
+Self-contained tidyverse R implementation of the structural `tau`-KKT-SQP annual-to-quarterly GDP growth forecast disaggregation method — combining a unified dual-regularized saddle-point KKT solver, full cross-year error covariance, exact arithmetic level-sum Gauss–Newton SQP reconciliation, and Kalman-filtered boundary continuity — with support for partial first-year observations ($`k \in \{0, 1, 2, 3\}`$) and non-calendar financial years.
 
 ## Contents
 
-- [disaggregate_growth_tau_kkt.R](disaggregate_growth_tau_kkt.R) — Pure, side-effect-free library exporting `disaggregate_growth_tau_kkt()`, `sweep_tau_tradeoff()`, `calibrate_benchmark_tau_by_y1_error()`, `compute_economy_volatility_stats()`, `calibrate_tau_cross_country()`, and fiscal-year helper functions. Requires no external QP solver.
-- [disaggregate_growth_tau_kkt.md](disaggregate_growth_tau_kkt.md) — Standalone technical guide covering intuition, the mixed hard/soft KKT saddle-point system, variance ratios $`\rho_h(k)`$, non-calendar financial years, calibrating `tau`, and understanding `anchor_weight`.
-- [example_imf_public_weo_qnea_disaggregation.R](example_imf_public_weo_qnea_disaggregation.R) — End-to-end multi-economy example using only the unauthenticated IMF SDMX 3.0 public API (`IMF.STA/QNEA/+` and `IMF.RES/WEO/+`), dynamically retaining economies with complete public WEO forecast coverage and valid QNEA history, with a toggle between the `2026-09-30` pre-October-WEO QNEA snapshot and the latest release. Produces quarterly paths and annual reconciliation grid PNGs plus tidy CSVs.
-- [example_india_rbi_fy_disaggregation.R](example_india_rbi_fy_disaggregation.R) — Fully offline worked example applying April–March fiscal-year disaggregation (`fy_start_quarter = 2L`) to an embedded Indian SA real GDP snapshot and Reserve Bank of India FY2026–27 / FY2027–28 projections.
+- [disaggregate_growth_tau_kkt.R](disaggregate_growth_tau_kkt.R) — Pure, side-effect-free library exporting `disaggregate_growth_tau_kkt()`, `sweep_tau_tradeoff()`, `calibrate_tau_by_shock_absorption()`, `estimate_quarterly_noise_stats()`, `calibrate_disagg_params()`, and fiscal-year helper functions. Requires no external QP solver or vintage history.
+- [disaggregate_growth_tau_kkt.md](disaggregate_growth_tau_kkt.md) — Standalone technical guide covering mathematical intuition, the unified dual-regularized KKT-SQP formulation, full cross-year covariance $`\boldsymbol{\Sigma}_\rho(k)`$, non-calendar financial years, and vintage-free parameter calibration.
+- [example_imf_public_weo_qnea_disaggregation.R](example_imf_public_weo_qnea_disaggregation.R) — End-to-end multi-economy example using only the unauthenticated IMF SDMX 3.0 public API (`IMF.STA/QNEA/+` and `IMF.RES/WEO/+`), automatically calibrating `(tau, anchor_weight)` for each economy from its QNEA history via `calibrate_disagg_params()`, and producing quarterly paths and annual reconciliation grid PNGs plus tidy CSVs.
+- [example_india_rbi_fy_disaggregation.R](example_india_rbi_fy_disaggregation.R) — Fully offline worked example applying automated data-driven calibration (`tau = "auto", anchor_weight = "auto"`) and April–March fiscal-year disaggregation (`fy_start_quarter = 2L`) to an embedded 2004–2026 Indian SA real GDP history and Reserve Bank of India FY2026–27 / FY2027–28 projections.
 
 ## Prerequisites
 
